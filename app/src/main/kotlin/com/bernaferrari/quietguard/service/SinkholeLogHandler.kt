@@ -63,7 +63,7 @@ internal class SinkholeLogHandler(
     private fun log(packet: Packet, connection: Int, interactive: Boolean) {
         val database = AndroidFirewallDatabase.getInstance(context)
         val destination = packet.daddr ?: return
-        val domainName = database.getQName(packet.uid, destination)
+        val domainName = database.getQName(packet.uid, destination, packet.time)
 
         if (!prefs.getBoolean("log", false)) return
         database.insertLog(packet, domainName, connection, interactive)
@@ -100,7 +100,7 @@ internal class SinkholeLogHandler(
 
         val destination = usage.DAddr ?: return
         val database = AndroidFirewallDatabase.getInstance(context)
-        val domainName = database.getQName(usage.Uid, destination)
+        val domainName = database.getQName(usage.Uid, destination, usage.Time)
         Log.i(TAG, "Usage account $usage dname=$domainName")
         database.updateUsage(usage, domainName)
     }

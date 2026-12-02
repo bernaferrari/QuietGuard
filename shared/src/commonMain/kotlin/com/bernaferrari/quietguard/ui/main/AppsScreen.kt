@@ -453,7 +453,7 @@ fun AppsScreen(
                                 when (item) {
                                     is AppListItem.Header -> {
                                         item(key = "header_${item.letter}") {
-                                            SectionHeader(letter = item.letter)
+                                            SectionHeader(letter = item.letter, showNetworks = item == groupedRules.first())
                                         }
                                     }
 
@@ -530,21 +530,30 @@ private sealed interface AppListItem {
 }
 
 @Composable
-private fun SectionHeader(letter: String) {
-    Text(
-        text = letter,
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.Bold,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(
-                start = 32.dp,
-                end = 16.dp,
-                top = 16.dp,
-                bottom = 4.dp,
-            ),
-    )
+private fun SectionHeader(letter: String, showNetworks: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 16.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(NetworkSegmentGap),
+    ) {
+        Text(
+            text = letter,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f),
+        )
+        if (showNetworks) {
+            for (label in listOf(Res.string.title_wifi, Res.string.title_mobile)) {
+                Text(
+                    text = stringResource(label),
+                    modifier = Modifier.width(NetworkSegmentWidth),
+                    style = MaterialTheme.typography.labelMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+        }
+    }
 }
 
 @Composable

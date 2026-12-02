@@ -48,6 +48,7 @@
     <string name="menu_firewall">Firewall</string>
     <string name="status_enabled">Firewall enabled</string>
     <string name="status_disabled">Firewall disabled</string>
+    <string name="home_restricted_count">Apps with network restrictions in your list · %1$d</string>
     <string name="home_status_on_body">Apps connect only the way you allow.</string>
     <string name="home_status_off_body">Every app has unrestricted internet access.</string>
     <string name="status_active">Firewall active</string>

@@ -60,9 +60,9 @@ How the layers depend on each other: [ARCHITECTURE.md](ARCHITECTURE.md).
 ./scripts/verify-android-ci.sh
 ```
 
-[CI](../.github/workflows/ci.yml) runs the first two on every push and pull request (jobs **KMP web** and
-**Rust engine tests**). It never builds the Android app: `verify-android-ci.sh` (shared host tests plus an arm64
-debug APK) is local only, and the [Release](../.github/workflows/release.yml) workflow builds the APK on `v*` tags.
+[CI](../.github/workflows/ci.yml) runs all three checks on pushes and pull requests. Android CI runs the
+shared and app host tests and builds an arm64 debug APK. The [Release](../.github/workflows/release.yml)
+workflow builds the release artifact on `v*` tags.
 Multi-ABI builds, emulator tests and Play packaging are not covered anywhere.
 
 ## Store screenshots and icon

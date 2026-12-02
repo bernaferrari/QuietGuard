@@ -15,7 +15,6 @@ import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.Log
 import com.bernaferrari.quietguard.*
-import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.shared.R
 import com.bernaferrari.quietguard.ui.theme.THEME_DEFAULT
@@ -136,16 +135,9 @@ internal class SinkholeNotifications(
                 .setVisibility(Notification.VISIBILITY_SECRET)
 
             val packageName = packages[0]
-            val wifi =
-                prefs.getBoolean(
-                    PreferencesRepository.namespaced("wifi", packageName),
-                    prefs.getBoolean(PreferenceKeys.WHITELIST_WIFI),
-                )
-            val other =
-                prefs.getBoolean(
-                    PreferencesRepository.namespaced("other", packageName),
-                    prefs.getBoolean(PreferenceKeys.WHITELIST_OTHER),
-                )
+            val rule = Rule.getRules(true, context).firstOrNull { it.packageName == packageName && it.uid == uid } ?: return
+            val wifi = rule.wifi_blocked
+            val other = rule.other_blocked
 
             val riWifi = Intent(context, ServiceSinkhole::class.java)
             riWifi.putExtra(ServiceSinkhole.EXTRA_COMMAND, ServiceSinkhole.Command.set)

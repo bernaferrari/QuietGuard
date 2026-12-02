@@ -145,7 +145,7 @@ private class FixtureRulesRepository(private val apps: List<Pair<FixtureApp, Int
                 .sortedBy { it.name?.lowercase() }
                 .also { rules = it }
 
-    override fun persistRule(rule: FirewallRule, allRules: List<FirewallRule>) {
-        rules = allRules
+    override fun persistRule(before: FirewallRule, after: FirewallRule) {
+        rules = rules.orEmpty().map { if (it.packageName == before.packageName) after else it }
     }
 }

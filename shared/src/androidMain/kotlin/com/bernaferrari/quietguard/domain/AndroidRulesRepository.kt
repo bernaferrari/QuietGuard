@@ -26,69 +26,24 @@ class AndroidRulesRepository(
     fun loadAllRules(): List<FirewallRule> =
         Rule.getRules(all = true, context).map { it.toFirewallRule() }
 
-    override fun persistRule(rule: FirewallRule, allRules: List<FirewallRule>) {
-        persistRules(
-            rule,
-            allInstalledRules.map { it.copy() } + allRules,
-            wifi = true,
-            mobile = true,
-            includeOtherSettings = true,
-        )
+    override fun persistRule(before: FirewallRule, after: FirewallRule) {
+        write(before, allInstalledRules, RuleSetting.changes(before, after))
     }
 
-    fun persistNetworkRule(
-        rule: FirewallRule,
-        allRules: List<FirewallRule>,
-        wifi: Boolean,
-        mobile: Boolean,
-    ) {
-        persistRules(rule, allRules, wifi, mobile, includeOtherSettings = false)
+    fun setNetworkRule(uid: Int, packageName: String, setting: RuleSetting, blocked: Boolean) {
+        require(setting == RuleSetting.Wifi || setting == RuleSetting.Mobile)
+        val installed = loadAllRules()
+        val rule = installed.firstOrNull { it.uid == uid && it.packageName == packageName } ?: return
+        write(rule, installed, mapOf(setting to blocked))
     }
 
-    private fun persistRules(
-        rule: FirewallRule,
-        allRules: List<FirewallRule>,
-        wifi: Boolean,
-        mobile: Boolean,
-        includeOtherSettings: Boolean,
-    ) {
-        val byPackage = allRules.distinctBy { it.packageName }.associateBy { it.packageName }
-        val visited = mutableSetOf<String>()
-        val affectedUids = mutableSetOf<Int>()
-        val changes = mutableMapOf<String, Boolean?>()
-
-        fun write(target: FirewallRule) {
-            val packageName = target.packageName ?: return
-            if (!visited.add(packageName)) return
-            affectedUids += target.uid
-
-            fun store(prefix: String, value: Boolean, default: Boolean) {
-                val key = PreferencesRepository.namespaced(prefix, packageName)
-                changes[key] = value.takeUnless { it == default }
-            }
-
-            if (wifi) {
-                store("wifi", rule.wifi_blocked, target.wifi_default)
-            }
-            if (mobile) {
-                store("other", rule.other_blocked, target.other_default)
-            }
-            if (includeOtherSettings) {
-                store("apply", rule.apply, true)
-                store("screen_wifi", rule.screen_wifi, target.screen_wifi_default)
-                store("screen_other", rule.screen_other, target.screen_other_default)
-                store("roaming", rule.roaming, target.roaming_default)
-                store("lockdown", rule.lockdown, false)
-                store("notify", rule.notify, true)
-            }
-            target.related.forEach { name -> byPackage[name]?.let(::write) }
-        }
-
-        write(rule)
+    private fun write(rule: FirewallRule, installed: List<FirewallRule>, edits: Map<RuleSetting, Boolean>) {
+        val affected = rule.relatedRules(installed)
+        val changes = affected.preferenceChanges(edits)
         if (changes.isEmpty()) return
         preferencesRepository.putBooleans(changes)
-        val notifications = context.getSystemService(NotificationManager::class.java)
-        affectedUids.forEach { notifications.cancel(it) }
+        val manager = context.getSystemService(NotificationManager::class.java)
+        affected.map { it.uid }.distinct().forEach { manager.cancel(it) }
         NetGuardPlatform.firewall.reload("rule changed", false)
         NetGuardPlatform.widgets.updateFirewall()
     }

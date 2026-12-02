@@ -84,13 +84,15 @@ class MainViewModel(
 
     init {
         viewModelScope.launch {
-            preferencesRepository.changes.collect { changedKeys ->
-                if (changedKeys.any { !PreferenceKeys.isPerAppRuleKey(it) }) {
-                    pendingRefreshJob?.cancel()
-                    pendingRefreshJob = launch {
-                        delay(300L)
-                        loadRules(refreshFromSystem = false)
-                    }
+            preferencesRepository.changes.collect { keys ->
+                pendingRefreshJob?.cancel()
+                if (keys.any(PreferenceKeys::isPerAppRuleKey)) {
+                    loadRules(refreshFromSystem = false)
+                    return@collect
+                }
+                pendingRefreshJob = launch {
+                    delay(300L)
+                    loadRules(refreshFromSystem = false)
                 }
             }
         }
@@ -147,11 +149,11 @@ class MainViewModel(
             return
         }
 
-        val updatedRule = transform(rules[index])
+        val previousRule = rules[index]
+        val updatedRule = transform(previousRule)
         rules[index] = updatedRule
-        rulesRepository.persistRule(updatedRule, rules)
+        rulesRepository.persistRule(previousRule, updatedRule)
         _rulesUiState.update { state -> state.copy(data = rules.toList()) }
-        loadRules(refreshFromSystem = false)
     }
 
     override fun onCleared() {

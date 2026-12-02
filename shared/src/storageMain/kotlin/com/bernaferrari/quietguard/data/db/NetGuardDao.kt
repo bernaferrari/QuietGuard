@@ -270,14 +270,17 @@ interface NetGuardDao {
 
     @Query(
         """
-        SELECT d.qname
-        FROM dns AS d
-        WHERE d.resource = :resource
-        ORDER BY (d.uid = :uid) DESC, d.qname
-        LIMIT 1
+        WITH fresh AS (
+            SELECT qname, CASE WHEN :uid >= 0 AND uid = :uid THEN 1 ELSE 0 END AS same_app
+            FROM dns
+            WHERE resource = :resource AND time <= :at AND time + ttl > :at
+        )
+        SELECT CASE WHEN COUNT(DISTINCT qname) = 1 THEN MIN(qname) END
+        FROM fresh
+        WHERE same_app = (SELECT MAX(same_app) FROM fresh)
         """
     )
-    suspend fun getQName(uid: Int, resource: String): String?
+    suspend fun getQName(uid: Int, resource: String, at: Long): String?
 
     @Query(
         """

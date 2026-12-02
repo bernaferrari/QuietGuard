@@ -32,41 +32,13 @@ class WasmRulesRepository(
         return cachedRules!!
     }
 
-    override fun persistRule(rule: FirewallRule, allRules: List<FirewallRule>) {
-        val packageName = rule.packageName ?: return
-        persistPref("wifi", packageName, rule.wifi_blocked, rule.wifi_default)
-        persistPref("other", packageName, rule.other_blocked, rule.other_default)
-        persistPref("apply", packageName, rule.apply, default = true)
-        persistPref("screen_wifi", packageName, rule.screen_wifi, rule.screen_wifi_default)
-        persistPref("screen_other", packageName, rule.screen_other, rule.screen_other_default)
-        persistPref("roaming", packageName, rule.roaming, rule.roaming_default)
-        if (rule.lockdown) {
-            preferencesRepository.putBoolean(PreferencesRepository.namespaced("lockdown", packageName), true)
-        } else {
-            preferencesRepository.removeBoolean(PreferencesRepository.namespaced("lockdown", packageName))
-        }
-        if (rule.notify) {
-            preferencesRepository.removeBoolean(PreferencesRepository.namespaced("notify", packageName))
-        } else {
-            preferencesRepository.putBoolean(PreferencesRepository.namespaced("notify", packageName), false)
-        }
+    override fun persistRule(before: FirewallRule, after: FirewallRule) {
+        val edits = RuleSetting.changes(before, after)
+        val changes = before.relatedRules(cachedRules.orEmpty()).preferenceChanges(edits)
+        cachedRules = null
+        preferencesRepository.putBooleans(changes)
         NetGuardPlatform.firewall.reload("rule changed", false)
         NetGuardPlatform.widgets.updateFirewall()
-        cachedRules = allRules.map { current -> if (current.packageName == rule.packageName) rule.copy() else current.copy() }
-    }
-
-    private fun persistPref(
-        prefix: String,
-        packageName: String,
-        value: Boolean,
-        default: Boolean,
-    ) {
-        val key = PreferencesRepository.namespaced(prefix, packageName)
-        if (value == default) {
-            preferencesRepository.removeBoolean(key)
-        } else {
-            preferencesRepository.putBoolean(key, value)
-        }
     }
 
     private fun applyPrefs(rule: FirewallRule): FirewallRule {

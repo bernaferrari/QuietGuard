@@ -54,6 +54,8 @@ import com.bernaferrari.quietguard.ui.util.StatePlaceholder
 import com.bernaferrari.quietguard.generated.resources.Res
 import com.bernaferrari.quietguard.generated.resources.home_status_needs_attention_body
 import com.bernaferrari.quietguard.generated.resources.home_status_off_body
+import com.bernaferrari.quietguard.domain.NetworkRuleState
+import com.bernaferrari.quietguard.generated.resources.home_restricted_count
 import com.bernaferrari.quietguard.generated.resources.home_status_on_body
 import com.bernaferrari.quietguard.generated.resources.home_status_paused_body
 import com.bernaferrari.quietguard.generated.resources.home_status_updating_body
@@ -75,6 +77,11 @@ fun HomeScreen(
     onToggleEnabled: (Boolean) -> Unit,
 ) {
     val firewallState by viewModel.firewallState.collectAsStateWithLifecycle()
+    val rules by viewModel.rulesUiState.collectAsStateWithLifecycle()
+    LaunchedEffect(viewModel) { viewModel.ensureRulesLoaded() }
+    val restrictedCount = remember(rules.data, rules.hasReceived) {
+        if (rules.hasReceived) rules.data.count { it.networkRuleState == NetworkRuleState.Blocked } else null
+    }
     if (!firewallState.isReady) {
         StatePlaceholder(
             title = stringResource(Res.string.ui_loading),
@@ -126,6 +133,7 @@ fun HomeScreen(
                 StatusCard(
                     requested = requested,
                     protection = protection,
+                    restrictedCount = restrictedCount,
                     active = active,
                     onToggle = onToggleEnabled,
                     modifier = Modifier.fillMaxWidth(),
@@ -144,6 +152,7 @@ fun HomeScreen(
 private fun StatusCard(
     requested: Boolean,
     protection: ProtectionState,
+    restrictedCount: Int?,
     active: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -341,7 +350,9 @@ private fun StatusCard(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = statusBody,
+                text = if (active && restrictedCount != null) {
+                    stringResource(Res.string.home_restricted_count, restrictedCount)
+                } else statusBody,
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

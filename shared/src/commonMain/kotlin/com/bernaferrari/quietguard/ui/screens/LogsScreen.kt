@@ -860,15 +860,7 @@ private fun LogEntryCard(
     val protocolText = entry.protocolLabel.uppercase()
     val statusLabel = if (isAllowed) stringResource(Res.string.menu_traffic_allowed)
     else stringResource(Res.string.menu_traffic_blocked)
-    val metadataText = buildString {
-        append(entry.timeText)
-        append(" • ")
-        append(protocolText)
-        destinationPresentation.detail?.let {
-            append(" • ")
-            append(it)
-        }
-    }
+    val metadataText = "${entry.timeText} • $protocolText"
     val shape = groupItemShape(position)
 
     Surface(
@@ -903,10 +895,10 @@ private fun LogEntryCard(
                 }
                 Text(
                     text = destinationPresentation.headline,
-                    style = if (showAppName) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-                    color = if (showAppName) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                    fontWeight = if (showAppName) FontWeight.Normal else FontWeight.SemiBold,
-                    maxLines = 1,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
@@ -920,7 +912,11 @@ private fun LogEntryCard(
                         contentColor = statusContentColor,
                         icon = if (isAllowed) MaterialSymbols.Filled.CheckCircle else MaterialSymbols.Filled.Block,
                     )
-                    MetaTextBadge(text = metadataText)
+                    Text(
+                        text = metadataText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Icon(
@@ -1171,7 +1167,6 @@ private fun StatusTextBadge(
     contentColor: androidx.compose.ui.graphics.Color,
     icon: MaterialIcon,
 ) {
-    val spacing = MaterialTheme.spacing
     Surface(
         color = containerColor,
         shape = MaterialTheme.shapes.extraSmall,
@@ -1184,33 +1179,15 @@ private fun StatusTextBadge(
             Icon(
                 icon = icon,
                 contentDescription = null,
-                modifier = Modifier.size(10.dp),
+                modifier = Modifier.size(14.dp),
                 tint = contentColor,
             )
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
                 color = contentColor,
             )
         }
-    }
-}
-
-@Composable
-private fun MetaTextBadge(text: String) {
-    val spacing = MaterialTheme.spacing
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = MaterialTheme.shapes.extraSmall,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = spacing.extraSmall, vertical = 2.dp),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

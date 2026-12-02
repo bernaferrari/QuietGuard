@@ -130,7 +130,8 @@ class AndroidFirewallDatabase private constructor(context: Context) {
         dbCall { dao.deleteAllDns() }
     }
 
-    fun getQName(uid: Int, ip: String): String? = dbCall { dao.getQName(uid, ip) }
+    fun getQName(uid: Int, ip: String, at: Long): String? =
+        dbCall { dao.getQName(uid, ip, at) }
 
     fun getAccessDns(dname: String?) = dbCall {
         dao.getAccessDns(System.currentTimeMillis(), dname)

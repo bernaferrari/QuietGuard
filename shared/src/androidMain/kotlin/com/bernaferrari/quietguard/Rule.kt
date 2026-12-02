@@ -228,19 +228,15 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 if (refresh) clearCache()
                 val default_wifi = context.preferences().getBoolean(PreferenceKeys.WHITELIST_WIFI)
                 val default_other = context.preferences().getBoolean(PreferenceKeys.WHITELIST_OTHER)
-                var default_screen_wifi = context.preferences().getBoolean("screen_wifi", false)
-                var default_screen_other = context.preferences().getBoolean("screen_other", false)
+                val default_screen_wifi = context.preferences().getBoolean("screen_wifi", false)
+                val default_screen_other = context.preferences().getBoolean("screen_other", false)
                 val default_roaming = context.preferences().getBoolean("whitelist_roaming", true)
 
                 val manage_system = context.preferences().getBoolean("manage_system", false)
-                val screen_on = context.preferences().getBoolean(PreferenceKeys.SCREEN_ON)
                 val show_user = context.preferences().getBoolean("show_user", true)
                 val show_system = context.preferences().getBoolean("show_system", false)
                 val show_nointernet = context.preferences().getBoolean("show_nointernet", true)
                 val show_disabled = context.preferences().getBoolean("show_disabled", true)
-
-                default_screen_wifi = default_screen_wifi && screen_on
-                default_screen_other = default_screen_other && screen_on
 
                 val pre_wifi_blocked = HashMap<String, Boolean>()
                 val pre_other_blocked = HashMap<String, Boolean>()
@@ -425,7 +421,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                                             packageName,
                                         ),
                                         rule.screen_wifi_default,
-                                    ) && screen_on
+                                    )
                             rule.screen_other =
                                 context
                                     .preferences()
@@ -435,7 +431,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                                             packageName,
                                         ),
                                         rule.screen_other_default,
-                                    ) && screen_on
+                                    )
                             rule.roaming =
                                 context
                                     .preferences()

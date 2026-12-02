@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local Android check (not everyday GitHub CI): shared host tests + single-ABI debug APK.
+# Android CI: shared and app host tests plus a single-ABI debug APK.
 # Tag releases use scripts/stage-release-apk.sh instead.
 # Usage:
 #   ./scripts/verify-android-ci.sh
@@ -28,12 +28,8 @@ done
 
 cd "$ROOT"
 
-echo "==> Shared Android host tests"
-# AGP KMP androidLibrary + withHostTest → testAndroidHostTest
-./gradlew :shared:testAndroidHostTest --no-daemon --build-cache
-
-echo "==> Debug APK (ABI=${ABI})"
-./gradlew :app:assembleDebug \
+echo "==> Shared tests, app tests and debug APK (ABI=${ABI})"
+./gradlew :shared:testAndroidHostTest :app:testDebugUnitTest :app:assembleDebug \
   -Pquietguard.abis="${ABI}" \
   --no-daemon \
   --build-cache

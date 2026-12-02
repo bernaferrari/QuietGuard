@@ -28,6 +28,8 @@ import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.bernaferrari.quietguard.data.PreferenceKeys
+import com.bernaferrari.quietguard.domain.AndroidRulesRepository
+import com.bernaferrari.quietguard.domain.RuleSetting
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.data.db.ForwardEntity
 import com.bernaferrari.quietguard.data.preferences
@@ -52,7 +54,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.locks.ReentrantReadWriteLock
-
+import org.koin.android.ext.android.inject
 
 class ServiceSinkhole : VpnService() {
     @Volatile private var destroying = false
@@ -77,6 +79,7 @@ class ServiceSinkhole : VpnService() {
     private val prefs: PreferencesRepository
         get() = applicationContext.preferences()
 
+    private val rulesRepository: AndroidRulesRepository by inject()
     private val notifications by lazy { SinkholeNotifications(this, prefs) }
     private val trafficNotifications by lazy { TrafficNotificationPresenter(this, prefs) }
     private val networkMonitor by lazy {
@@ -196,6 +199,21 @@ class ServiceSinkhole : VpnService() {
                 !prefs.getBoolean(PreferenceKeys.ENABLED)
         ) {
             Log.i(TAG, "Queued call resume ignored because the firewall is disabled")
+            return
+        }
+
+        if (cmd == Command.set) {
+            val pkg = intent.getStringExtra(EXTRA_PACKAGE) ?: return
+            val setting = when (intent.getStringExtra(EXTRA_NETWORK)) {
+                "wifi" -> RuleSetting.Wifi
+                "other" -> RuleSetting.Mobile
+                else -> return
+            }
+            if (!intent.hasExtra(EXTRA_BLOCKED)) return
+            val uid = intent.getIntExtra(EXTRA_UID, -1)
+            val blocked = intent.getBooleanExtra(EXTRA_BLOCKED, false)
+            rulesRepository.setNetworkRule(uid, pkg, setting, blocked)
+            notifications.showNewApplication(uid)
             return
         }
 
@@ -408,10 +426,11 @@ class ServiceSinkhole : VpnService() {
         val listRule = Rule.getRules(true, this@ServiceSinkhole)
 
         if (interactive) {
+            val screenRulesEnabled = prefs.getBoolean(PreferenceKeys.SCREEN_ON)
             var process = false
             for (rule in listRule) {
                 val blocked = if (lastMetered) rule.other_blocked else rule.wifi_blocked
-                val screen = if (lastMetered) rule.screen_other else rule.screen_wifi
+                val screen = screenRulesEnabled && (if (lastMetered) rule.screen_other else rule.screen_wifi)
                 if (blocked && screen) {
                     process = true
                     break
@@ -1101,10 +1120,11 @@ class ServiceSinkhole : VpnService() {
                 lockdown,
         )
 
+        val screenRulesEnabled = prefs.getBoolean(PreferenceKeys.SCREEN_ON)
         for (rule in listRule) {
             if (!rule.pkg || !rule.apply || (!manageSystem && rule.system)) continue
             val blocked = if (metered) rule.other_blocked else rule.wifi_blocked
-            val screen = if (metered) rule.screen_other else rule.screen_wifi
+            val screen = screenRulesEnabled && (if (metered) rule.screen_other else rule.screen_wifi)
             if (
                 (!blocked || (screen && lastInteractive)) &&
                     (!metered || !(rule.roaming && roaming)) &&
@@ -1427,7 +1447,9 @@ class ServiceSinkhole : VpnService() {
     private val packageChangedReceiver by lazy {
         SinkholePackageChangeReceiver(
             preferences = { prefs },
-            onNewApplication = { uid -> notifications.showNewApplication(uid) },
+            onNewApplication = { uid ->
+                commandHandler.post { if (!destroying) notifications.showNewApplication(uid) }
+            },
             onReload = { reason, context -> reload(reason, context, false) },
         )
     }
@@ -1629,15 +1651,6 @@ class ServiceSinkhole : VpnService() {
 
         var actualIntent = intent
 
-        if (
-            actualIntent != null &&
-                actualIntent.hasExtra(EXTRA_COMMAND) &&
-                getCommandExtra(actualIntent) == Command.set
-        ) {
-            set(actualIntent)
-            return START_STICKY
-        }
-
         getLock(this).acquire()
 
         val enabled = prefs.getBoolean("enabled", false)
@@ -1668,32 +1681,6 @@ class ServiceSinkhole : VpnService() {
         }
 
         return START_STICKY
-    }
-
-    private fun set(intent: Intent) {
-        val uid = intent.getIntExtra(EXTRA_UID, 0)
-        val network = intent.getStringExtra(EXTRA_NETWORK) ?: return
-        val pkg = intent.getStringExtra(EXTRA_PACKAGE) ?: return
-        if (network != "wifi" && network != "other") return
-        val blocked = intent.getBooleanExtra(EXTRA_BLOCKED, false)
-        Log.i(TAG, "Set $pkg $network=$blocked")
-
-        val defaultWifi = prefs.getBoolean(PreferenceKeys.WHITELIST_WIFI)
-        val defaultOther = prefs.getBoolean(PreferenceKeys.WHITELIST_OTHER)
-
-        val key = PreferencesRepository.namespaced(network, pkg)
-        if (blocked == (if ("wifi" == network) defaultWifi else defaultOther)) {
-            prefs.remove(key)
-        } else {
-            prefs.putBoolean(key, blocked)
-        }
-
-        reload("notification", this@ServiceSinkhole, false)
-
-        notifications.showNewApplication(uid)
-
-        val ruleset = Intent(ActivityMain.ACTION_RULES_CHANGED).setPackage(packageName)
-        sendBroadcast(ruleset)
     }
 
     override fun onRevoke() {

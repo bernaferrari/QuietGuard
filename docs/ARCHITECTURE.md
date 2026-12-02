@@ -138,11 +138,9 @@ An empty collection is empty **only** when the resource is ready. Do not infer r
 
 ## CI mapping
 
-Push/PR CI stays fast on purpose (KMP web was built so GitHub never has to NDK-cross every commit):
-
 | When | Proves |
 |------|--------|
 | Push/PR **KMP web** | Wasm distribution (`scripts/verify-web-deploy.sh`) |
 | Push/PR **Rust** | Host `cargo test` in `app/src/main/rust` (no NDK) |
-| Local `scripts/verify-android-ci.sh` | Shared host tests + optional arm64 debug APK |
+| Push/PR **Android**, local `scripts/verify-android-ci.sh` | Shared and app host tests + arm64 debug APK |
 | Tag `v*` **Release** | NDK + arm64 APK via `.github/actions/setup-android-ndk-rust` |

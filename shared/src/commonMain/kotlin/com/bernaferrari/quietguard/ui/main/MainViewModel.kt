@@ -6,6 +6,9 @@ import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.domain.RulesRepository
+import com.bernaferrari.quietguard.platform.PlatformContext
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import com.bernaferrari.quietguard.ui.util.UiAsyncState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -20,6 +23,25 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.koin.core.annotation.KoinViewModel
 
+internal fun resolveProtectionState(
+    requested: Boolean,
+    reported: ProtectionState,
+    demoMode: Boolean,
+): ProtectionState =
+    if (demoMode) {
+        if (requested) ProtectionState.Active else ProtectionState.Off
+    } else {
+        reported
+    }
+
+data class FirewallUiState(
+    val requested: Boolean,
+    val protection: ProtectionState,
+) {
+    val activelyProtected: Boolean
+        get() = protection == ProtectionState.Active
+}
+
 @KoinViewModel
 class MainViewModel(
     private val preferencesRepository: PreferencesRepository,
@@ -28,11 +50,23 @@ class MainViewModel(
     private var pendingRefreshJob: Job? = null
     private var loadJob: Job? = null
 
-    val firewallState: StateFlow<UiAsyncState<Boolean>> =
-        combine(preferencesRepository.enabledFlow, preferencesRepository.isLoaded) { enabled, loaded
-                ->
+    val firewallState: StateFlow<UiAsyncState<FirewallUiState>> =
+        combine(
+                preferencesRepository.enabledFlow,
+                preferencesRepository.isLoaded,
+                ProtectionStateReporter.state,
+            ) { enabled, loaded, protection ->
                 UiAsyncState(
-                    data = enabled,
+                    data =
+                        FirewallUiState(
+                            requested = enabled,
+                            protection =
+                                resolveProtectionState(
+                                    requested = enabled,
+                                    reported = protection,
+                                    demoMode = PlatformContext.isDemoMode(),
+                                ),
+                        ),
                     isLoading = !loaded,
                     hasReceived = loaded,
                 )
@@ -40,7 +74,10 @@ class MainViewModel(
             .stateIn(
                 viewModelScope,
                 SharingStarted.WhileSubscribed(5_000),
-                UiAsyncState(data = false, isLoading = true),
+                UiAsyncState(
+                    data = FirewallUiState(requested = false, protection = ProtectionState.Off),
+                    isLoading = true,
+                ),
             )
     private val _rulesUiState = MutableStateFlow(UiAsyncState<List<FirewallRule>>(emptyList()))
     val rulesUiState: StateFlow<UiAsyncState<List<FirewallRule>>> = _rulesUiState.asStateFlow()
@@ -101,11 +138,11 @@ class MainViewModel(
     }
 
     fun updateRule(
-        uid: Int,
+        packageName: String,
         transform: (FirewallRule) -> FirewallRule,
     ) {
         val rules = _rulesUiState.value.data.toMutableList()
-        val index = rules.indexOfFirst { it.uid == uid }
+        val index = rules.indexOfFirst { it.packageName == packageName }
         if (index < 0) {
             return
         }
@@ -114,6 +151,7 @@ class MainViewModel(
         rules[index] = updatedRule
         rulesRepository.persistRule(updatedRule, rules)
         _rulesUiState.update { state -> state.copy(data = rules.toList()) }
+        loadRules(refreshFromSystem = false)
     }
 
     override fun onCleared() {

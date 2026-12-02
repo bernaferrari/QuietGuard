@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -42,20 +43,20 @@ internal fun FirewallStateShader(
     }
 
     val motion = LocalMotion.current
-    val phase = if (motion.reducedMotion) {
-        0f
-    } else {
-        val animatedPhase by rememberInfiniteTransition(label = "firewallShader").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = motion.durationSlow * 40, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "firewallShaderPhase",
-        )
-        animatedPhase
-    }
+    val phase: State<Float>? =
+        if (!motion.reducedMotion && enabledProgress > 0f) {
+            rememberInfiniteTransition(label = "firewallShader").animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = motion.durationSlow * 40, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "firewallShaderPhase",
+            )
+        } else {
+            null
+        }
 
     val paint = remember { AndroidPaint().apply { isAntiAlias = true } }
     val density = LocalDensity.current.density
@@ -67,8 +68,13 @@ internal fun FirewallStateShader(
     val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
 
     Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        if (!drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+            drawRect(secondary.copy(alpha = 0.035f + 0.025f * enabledProgress.coerceIn(0f, 1f)))
+            return@Canvas
+        }
         shader.setFloatUniform("iResolution", size.width, size.height)
-        shader.setFloatUniform("iTime", phase)
+        shader.setFloatUniform("iTime", phase?.value ?: 0f)
         shader.setFloatUniform("uEnabled", enabledProgress.coerceIn(0f, 1f))
         shader.setFloatUniform("uDark", if (isDarkTheme) 1f else 0f)
         shader.setFloatUniform("uPixelSize", 8f * density)

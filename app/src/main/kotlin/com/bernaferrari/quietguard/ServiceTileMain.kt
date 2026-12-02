@@ -1,24 +1,29 @@
 package com.bernaferrari.quietguard
 
-import android.app.AlarmManager
 import android.app.PendingIntent
-import android.content.Context
-import android.content.Intent
+import android.net.VpnService
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.util.Log
 import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.preferences
-import java.util.Date
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 
 class ServiceTileMain : PreferenceTileService() {
     override val logTag: String = TAG
     override val watchedKeys: Set<String> = setOf(PreferenceKeys.ENABLED)
 
     override fun updateTileState() {
-        val enabled = applicationContext.preferences().getBoolean(PreferenceKeys.ENABLED, false)
+        val protection = ProtectionStateReporter.state.value
         val tile = qsTile
         if (tile != null) {
-            tile.state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            tile.state = when (protection) {
+                ProtectionState.Active -> Tile.STATE_ACTIVE
+                ProtectionState.Updating -> Tile.STATE_UNAVAILABLE
+                else -> Tile.STATE_INACTIVE
+            }
+            tile.subtitle = getString(protection.labelResource())
             tile.icon = securityIcon()
             tile.updateTile()
         }
@@ -27,31 +32,36 @@ class ServiceTileMain : PreferenceTileService() {
     override fun onClick() {
         Log.i(TAG, "Click")
 
-        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(WidgetAdmin.INTENT_ON).setPackage(packageName)
-        val pi =
-            PendingIntentCompat.getBroadcast(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT)
-        am.cancel(pi)
-
-        val enabled = !applicationContext.preferences().getBoolean(PreferenceKeys.ENABLED, false)
-        applicationContext.preferences().putBoolean(PreferenceKeys.ENABLED, enabled)
-        if (enabled) {
-            ServiceSinkhole.start("tile", this)
-        } else {
-            ServiceSinkhole.stop("tile", this, false)
-
-            val auto =
-                applicationContext
-                    .preferences()
-                    .getString(PreferenceKeys.AUTO_ENABLE, "0")
-                    ?.toIntOrNull() ?: 0
-            if (auto > 0) {
-                Log.i(TAG, "Scheduling enabled after minutes=$auto")
-                val trigger = Date().time + auto * 60 * 1000L
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
+        when (ProtectionStateReporter.state.value) {
+            ProtectionState.Active -> WidgetAdmin.disableWithAutoEnable(this, "tile")
+            ProtectionState.Updating -> return
+            ProtectionState.Off -> openEnableFirewall()
+            ProtectionState.Paused, ProtectionState.NeedsAttention -> {
+                if (preferences().getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false) &&
+                    VpnService.prepare(this) == null
+                ) {
+                    WidgetAdmin.cancelAutoEnable(this)
+                    ServiceSinkhole.start("tile", this)
+                } else {
+                    openEnableFirewall()
+                }
             }
         }
-        Widgets.updateFirewall(this)
+    }
+
+    private fun openEnableFirewall() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val launch = PendingIntent.getActivity(
+                this,
+                0,
+                ActivityMain.createEnableFirewallIntent(this),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            startActivityAndCollapse(launch)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(ActivityMain.createEnableFirewallIntent(this))
+        }
     }
 
     companion object {

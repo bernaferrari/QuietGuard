@@ -457,4 +457,8 @@ Your internet traffic is not being sent to a remote VPN server.</string>
 
     <string name="label_dns_summary">%1$d entries • %2$d expired</string>
 
+    <string name="protection_active">Firewall active</string>
+    <string name="protection_updating">Firewall updating</string>
+    <string name="protection_paused">Firewall paused</string>
+    <string name="protection_needs_attention">Firewall needs attention</string>
 </resources>

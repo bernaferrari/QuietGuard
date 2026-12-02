@@ -39,7 +39,7 @@ class ServiceExternal : Service() {
         job = scope.launch {
             try {
                 previous?.join()
-                if (intent?.action == ACTION_DOWNLOAD_HOSTS_FILE) downloadHosts()
+                if (intent?.action == ACTION_DOWNLOAD_HOSTS_FILE && !BuildConfig.PLAY_STORE_RELEASE) downloadHosts()
             } finally {
                 withContext(Dispatchers.Main.immediate + NonCancellable) {
                     stopSelf(startId)
@@ -64,8 +64,8 @@ class ServiceExternal : Service() {
         val temporary = File.createTempFile("hosts-", ".tmp", filesDir)
         try {
             val url = URI(source).toURL()
-            require(url.protocol == "https" || url.protocol == "http") {
-                "Hosts URL must use HTTP or HTTPS"
+            require(url.protocol == "https") {
+                "Hosts URL must use HTTPS"
             }
             val connection =
                 (url.openConnection() as HttpURLConnection).apply {
@@ -79,10 +79,15 @@ class ServiceExternal : Service() {
                 connection.inputStream.use { input ->
                     FileOutputStream(temporary).use { output ->
                         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var downloaded = 0L
                         while (true) {
                             coroutineContext.ensureActive()
                             val bytes = input.read(buffer)
                             if (bytes == -1) break
+                            downloaded += bytes
+                            if (downloaded > MAX_HOSTS_BYTES) {
+                                throw IOException("Hosts file exceeds $MAX_HOSTS_BYTES bytes")
+                            }
                             output.write(buffer, 0, bytes)
                         }
                     }
@@ -109,6 +114,7 @@ class ServiceExternal : Service() {
 
     companion object {
         private const val TAG = "NetGuard.External"
+        private const val MAX_HOSTS_BYTES = 8L * 1024L * 1024L
         const val ACTION_DOWNLOAD_HOSTS_FILE = "com.bernaferrari.quietguard.DOWNLOAD_HOSTS_FILE"
 
         private fun getForegroundNotification(context: Context): Notification {

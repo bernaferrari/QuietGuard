@@ -1,30 +1,22 @@
 package com.bernaferrari.quietguard.ui.main
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import com.bernaferrari.quietguard.ui.theme.LocalMotion
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -37,26 +29,7 @@ internal fun FirewallStateShaderCanvas(
     enabledProgress: Float,
     modifier: Modifier = Modifier,
 ) {
-    val motion = LocalMotion.current
-    val phase =
-        if (motion.reducedMotion) {
-            0f
-        } else {
-            val animatedPhase by rememberInfiniteTransition(label = "firewallDitherCanvas").animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec =
-                    infiniteRepeatable(
-                        animation = tween(
-                            durationMillis = motion.durationSlow * 40,
-                            easing = LinearEasing,
-                        ),
-                        repeatMode = RepeatMode.Restart,
-                    ),
-                label = "firewallDitherCanvasPhase",
-            )
-            animatedPhase
-        }
+    val phase = 0f
     val colors = MaterialTheme.colorScheme
     val blend = enabledProgress.coerceIn(0f, 1f)
     val ink = lerp(colors.error, colors.secondary, blend)

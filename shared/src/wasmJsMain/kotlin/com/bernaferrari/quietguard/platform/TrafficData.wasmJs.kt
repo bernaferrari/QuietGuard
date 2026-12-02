@@ -105,10 +105,6 @@ actual fun registerUpdateCheckListener(
     onResult: (status: String?, version: String?) -> Unit
 ): () -> Unit = {}
 
-actual fun exportDnsToFile(onComplete: (success: Boolean, error: String?) -> Unit) {
-    onComplete(false, null)
-}
-
 actual suspend fun loadAccessEntries(uid: Int): List<AccessEntry> =
     dao().getAccessForUid(uid, 250).map { it.toAccessEntry() }
 

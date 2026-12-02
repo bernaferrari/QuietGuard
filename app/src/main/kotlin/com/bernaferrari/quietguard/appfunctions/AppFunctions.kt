@@ -1,7 +1,5 @@
 package com.bernaferrari.quietguard.appfunctions
 
-import android.app.PendingIntent
-import android.net.VpnService
 import androidx.annotation.RequiresApi
 import androidx.appfunctions.AppFunctionDeclaration
 import androidx.appfunctions.AppFunctionElementNotFoundException
@@ -9,15 +7,14 @@ import androidx.appfunctions.AppFunctionInvalidArgumentException
 import androidx.appfunctions.AppFunctionSerializable
 import androidx.appfunctions.AppFunctionService
 import androidx.appfunctions.AppFunctionServiceEntryPoint
-import androidx.appfunctions.AppFunctionStringValueConstraint
-import com.bernaferrari.quietguard.ActivityMain
 import com.bernaferrari.quietguard.AndroidFirewallDatabase
-import com.bernaferrari.quietguard.ServiceSinkhole
 import com.bernaferrari.quietguard.Util
-import com.bernaferrari.quietguard.Widgets
 import com.bernaferrari.quietguard.data.preferences
 import com.bernaferrari.quietguard.domain.AndroidRulesRepository
+import com.bernaferrari.quietguard.domain.NetworkRuleState
 import com.bernaferrari.quietguard.domain.FirewallRule
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.koin.core.component.KoinComponent
@@ -38,87 +35,12 @@ abstract class AppFunctions : AppFunctionService(), KoinComponent {
         withContext(Dispatchers.IO) {
             val rules = rulesRepository.loadAllRules()
             val blockedApps = rules.count { rule ->
-                rule.installedPackage && rule.internet && (rule.wifi_blocked || rule.other_blocked)
+                rule.installedPackage && rule.internet && rule.networkRuleState == NetworkRuleState.Blocked
             }
             FirewallStatus(
-                enabled = context.preferences().getBoolean("enabled", false),
+                enabled = ProtectionStateReporter.state.value == ProtectionState.Active,
                 lockdown = context.preferences().getBoolean("lockdown", false),
                 blockedAppCount = blockedApps,
-            )
-        }
-
-    /**
-     * Enables or disables the NetGuard VPN firewall. When VPN permission has not been granted yet,
-     * returns a [PendingIntent] that opens the app so the user can approve VPN access.
-     *
-     * @param enabled Whether the firewall should be active.
-     */
-    @AppFunctionDeclaration(isDescribedByKDoc = true)
-    suspend fun setFirewallEnabled(
-        enabled: Boolean,
-    ): FirewallToggleResult =
-        withContext(Dispatchers.IO) {
-            if (enabled) {
-                val vpnIntent = VpnService.prepare(context)
-                if (
-                    vpnIntent != null ||
-                        !context
-                            .preferences()
-                            .getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false)
-                ) {
-                    val confirmation =
-                        PendingIntent.getActivity(
-                            context,
-                            0,
-                            ActivityMain.createEnableFirewallIntent(context),
-                            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
-                        )
-                    return@withContext FirewallToggleResult(
-                        enabled = context.preferences().getBoolean("enabled", false),
-                        message = "VPN permission is required before the firewall can start.",
-                        confirmationIntent = confirmation,
-                    )
-                }
-                context.preferences().setEnabled(true)
-                ServiceSinkhole.start("appfunction", context)
-            } else {
-                context.preferences().setEnabled(false)
-                ServiceSinkhole.stop("appfunction", context, false)
-            }
-            Widgets.updateFirewall(context)
-            FirewallToggleResult(
-                enabled = enabled,
-                message =
-                    if (enabled) {
-                        "Firewall enabled."
-                    } else {
-                        "Firewall disabled."
-                    },
-            )
-        }
-
-    /**
-     * Enables or disables global lockdown mode. Lockdown blocks all apps except those explicitly
-     * allowed during lockdown.
-     *
-     * @param enabled Whether lockdown mode should be active.
-     */
-    @AppFunctionDeclaration(isDescribedByKDoc = true)
-    suspend fun setLockdownEnabled(
-        enabled: Boolean,
-    ): LockdownResult =
-        withContext(Dispatchers.IO) {
-            context.preferences().putBoolean("lockdown", enabled)
-            ServiceSinkhole.reload("appfunction lockdown", context, false)
-            Widgets.updateFirewall(context)
-            LockdownResult(
-                lockdown = enabled,
-                message =
-                    if (enabled) {
-                        "Lockdown enabled."
-                    } else {
-                        "Lockdown disabled."
-                    },
             )
         }
 
@@ -191,50 +113,6 @@ abstract class AppFunctions : AppFunctionService(), KoinComponent {
         }
 
     /**
-     * Blocks or allows internet access for an app on Wi-Fi and/or mobile data. Call [searchApps]
-     * first when the package name is unknown.
-     *
-     * @param packageName The Android package name of the target app.
-     * @param network Which network type to change. Accepts "WIFI", "MOBILE", or "BOTH".
-     * @param blocked Whether internet access should be blocked on the selected network(s).
-     */
-    @AppFunctionDeclaration(isDescribedByKDoc = true)
-    suspend fun setAppInternetBlocked(
-        packageName: String,
-        @AppFunctionStringValueConstraint(enumValues = ["WIFI", "MOBILE", "BOTH"]) network: String,
-        blocked: Boolean,
-    ): AppFirewallStatus =
-        withContext(Dispatchers.IO) {
-            val rules = rulesRepository.loadAllRules()
-            val rule = findRule(packageName, rules)
-            when (network) {
-                "WIFI" -> rule.wifi_blocked = blocked
-                "MOBILE" -> rule.other_blocked = blocked
-                "BOTH" -> {
-                    rule.wifi_blocked = blocked
-                    rule.other_blocked = blocked
-                }
-                else ->
-                    throw AppFunctionInvalidArgumentException(
-                        "Network must be WIFI, MOBILE, or BOTH."
-                    )
-            }
-            rulesRepository.persistNetworkRule(
-                rule,
-                rules,
-                wifi = network != "MOBILE",
-                mobile = network != "WIFI",
-            )
-            AppFirewallStatus(
-                packageName = rule.packageName.orEmpty(),
-                displayName = rule.name ?: rule.packageName.orEmpty(),
-                wifiBlocked = rule.wifi_blocked,
-                mobileBlocked = rule.other_blocked,
-                lockdownAllowed = rule.lockdown,
-            )
-        }
-
-    /**
      * Returns the most recent blocked connection attempts recorded by the firewall.
      *
      * @param limit Maximum number of entries to return. Defaults to 5.
@@ -291,32 +169,12 @@ abstract class AppFunctions : AppFunctionService(), KoinComponent {
     /** Current global firewall state. */
     @AppFunctionSerializable(isDescribedByKDoc = true)
     data class FirewallStatus(
-        /** Whether the NetGuard VPN firewall is active. */
+        /** Whether the NetGuard VPN firewall is currently enforcing. */
         val enabled: Boolean,
         /** Whether global lockdown mode is active. */
         val lockdown: Boolean,
         /** Number of apps with at least one blocked network path. */
         val blockedAppCount: Int,
-    )
-
-    /** Result of enabling or disabling the firewall. */
-    @AppFunctionSerializable(isDescribedByKDoc = true)
-    data class FirewallToggleResult(
-        /** Whether the firewall is active after this operation. */
-        val enabled: Boolean,
-        /** Human-readable status for the caller. */
-        val message: String,
-        /** Intent to launch when user confirmation is required, such as VPN approval. */
-        val confirmationIntent: PendingIntent? = null,
-    )
-
-    /** Result of enabling or disabling lockdown mode. */
-    @AppFunctionSerializable(isDescribedByKDoc = true)
-    data class LockdownResult(
-        /** Whether lockdown mode is active after this operation. */
-        val lockdown: Boolean,
-        /** Human-readable status for the caller. */
-        val message: String,
     )
 
     /** App entry returned by [searchApps]. */

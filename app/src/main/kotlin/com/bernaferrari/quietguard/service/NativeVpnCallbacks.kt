@@ -2,6 +2,9 @@ package com.bernaferrari.quietguard.service
 
 import com.bernaferrari.quietguard.*
 
+import android.os.Process
+import android.util.Log
+
 import com.bernaferrari.quietguard.netguard.NativeCallbacks
 import com.bernaferrari.quietguard.netguard.NativeDnsRecord
 import com.bernaferrari.quietguard.netguard.NativeFlow
@@ -25,60 +28,78 @@ internal class NativeVpnCallbacks(
     private val usageRecorder: (Usage) -> Unit,
     private val exitReporter: (String) -> Unit,
 ) : NativeCallbacks {
+    private inline fun <T> guarded(fallback: T, action: () -> T): T =
+        try {
+            action()
+        } catch (e: Exception) {
+            Log.w(TAG, "Native callback failed", e)
+            fallback
+        }
     override fun uidFor(flow: NativeFlow): Int =
-        uidFor(
-            flow.version,
-            flow.protocol,
-            flow.source,
-            flow.sourcePort,
-            flow.destination,
-            flow.destinationPort,
-        )
+        guarded(Process.INVALID_UID) {
+            uidFor(
+                flow.version,
+                flow.protocol,
+                flow.source,
+                flow.sourcePort,
+                flow.destination,
+                flow.destinationPort,
+            )
+        }
 
-    override fun allow(packet: NativePacket): NativeRedirect? {
-        val allowed = addressAllowed(packet.toPacket()) ?: return null
-        val redirected = allowed.raddr != null && allowed.rport != 0
-        return NativeRedirect(
-            allowed.raddr ?: packet.flow.destination,
-            if (allowed.rport != 0) allowed.rport else packet.flow.destinationPort,
-            redirected,
-        )
-    }
+    override fun allow(packet: NativePacket): NativeRedirect? =
+        guarded(null) {
+            val allowed = addressAllowed(packet.toPacket()) ?: return@guarded null
+            val redirected = allowed.raddr != null && allowed.rport != 0
+            NativeRedirect(
+                allowed.raddr ?: packet.flow.destination,
+                if (allowed.rport != 0) allowed.rport else packet.flow.destinationPort,
+                redirected,
+            )
+        }
 
-    override fun domainBlocked(name: String): Boolean = domainBlocked.invoke(name)
+    override fun domainBlocked(name: String): Boolean = guarded(true) { domainBlocked.invoke(name) }
 
     override fun logDnsBlocked(packet: NativePacket) {
-        packetLogger(packet.toPacket())
+        guarded(Unit) { packetLogger(packet.toPacket()) }
     }
 
     override fun dnsResolved(record: NativeDnsRecord) {
-        dnsRecorder(ResourceRecord().apply {
-            Time = record.timeMillis
-            QName = record.question
-            AName = record.answerName
-            Resource = record.resource
-            TTL = record.ttl
-            uid = record.uid
-        })
+        guarded(Unit) {
+            dnsRecorder(ResourceRecord().apply {
+                Time = record.timeMillis
+                QName = record.question
+                AName = record.answerName
+                Resource = record.resource
+                TTL = record.ttl
+                uid = record.uid
+            })
+        }
     }
 
-    override fun protectSocket(fd: Int): Boolean = socketProtector(fd)
+    override fun protectSocket(fd: Int): Boolean = guarded(false) { socketProtector(fd) }
 
     override fun usage(usage: NativeUsage) {
-        usageRecorder(Usage().apply {
-            Time = usage.timeMillis
-            Version = usage.flow.version
-            Protocol = usage.flow.protocol
-            DAddr = usage.flow.destination
-            DPort = usage.flow.destinationPort
-            Uid = usage.uid
-            Sent = usage.sent
-            Received = usage.received
-        })
+        guarded(Unit) {
+            usageRecorder(Usage().apply {
+                Time = usage.timeMillis
+                Version = usage.flow.version
+                Protocol = usage.flow.protocol
+                DAddr = usage.flow.destination
+                DPort = usage.flow.destinationPort
+                Uid = usage.uid
+                Sent = usage.sent
+                Received = usage.received
+            })
+        }
     }
 
     override fun reportExit(message: String) {
-        exitReporter(message)
+        guarded(Unit) { exitReporter(message) }
+    }
+
+    private companion object {
+        const val TAG = "NetGuard.NativeCallbacks"
     }
 }
 

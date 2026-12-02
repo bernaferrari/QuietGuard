@@ -39,30 +39,11 @@
     native <methods>;
 }
 
-#JNI callbacks
--keep class com.bernaferrari.quietguard.Allowed { *; }
--keep class com.bernaferrari.quietguard.Packet { *; }
--keep class com.bernaferrari.quietguard.ResourceRecord { *; }
--keep class com.bernaferrari.quietguard.Usage { *; }
--keep class com.bernaferrari.quietguard.ServiceSinkhole {
-    void nativeExit(java.lang.String);
-    void nativeError(int, java.lang.String);
-    void logPacket(com.bernaferrari.quietguard.Packet);
-    void dnsResolved(com.bernaferrari.quietguard.ResourceRecord);
-    boolean isDomainBlocked(java.lang.String);
-    int getUidQ(int, int, java.lang.String, int, java.lang.String, int);
-    com.bernaferrari.quietguard.Allowed isAddressAllowed(com.bernaferrari.quietguard.Packet);
-    void accountUsage(com.bernaferrari.quietguard.Usage);
-}
-
 #AndroidX
 
 -keepclassmembers class * implements android.os.Parcelable { static ** CREATOR; }
 
 
-
-#AdMob
--dontwarn com.google.android.gms.internal.**
 
 # Optional WindowManager extension/sidecar APIs are loaded reflectively.
 -dontwarn androidx.window.extensions.WindowExtensions

@@ -11,6 +11,7 @@ import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.data.preferences
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
+import com.bernaferrari.quietguard.ui.components.clearAppIconCache
 import com.bernaferrari.quietguard.shared.R
 import java.text.Collator
 import java.util.Locale
@@ -81,8 +82,9 @@ class Rule private constructor(info: PackageInfo, context: Context) {
         packageName = packageNameValue
         icon = appInfo.icon
         version = info.versionName
-        when (appInfo.uid) {
-            0 -> {
+        val appId = appInfo.uid % 100000
+        when {
+            packageNameValue == "root" && appId == 0 -> {
                 name = context.getString(R.string.title_root)
                 system = true
                 internet = true
@@ -90,7 +92,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 pkg = false
             }
 
-            1013 -> {
+            packageNameValue == "android.media" && appId == 1013 -> {
                 name = context.getString(R.string.title_mediaserver)
                 system = true
                 internet = true
@@ -98,7 +100,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 pkg = false
             }
 
-            1020 -> {
+            packageNameValue == "android.multicast" && appId == 1020 -> {
                 name = "MulticastDNSResponder"
                 system = true
                 internet = true
@@ -106,7 +108,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 pkg = false
             }
 
-            1021 -> {
+            packageNameValue == "android.gps" && appId == 1021 -> {
                 name = context.getString(R.string.title_gpsdaemon)
                 system = true
                 internet = true
@@ -114,7 +116,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 pkg = false
             }
 
-            1051 -> {
+            packageNameValue == "android.dns" && appId == 1051 -> {
                 name = context.getString(R.string.title_dnsdaemon)
                 system = true
                 internet = true
@@ -122,7 +124,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 pkg = false
             }
 
-            9999 -> {
+            packageNameValue == "nobody" && appId == 9999 -> {
                 name = context.getString(R.string.title_nobody)
                 system = true
                 internet = true
@@ -216,6 +218,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                 cacheSystem.clear()
                 cacheInternet.clear()
                 cacheEnabled.clear()
+                clearAppIconCache()
             }
         }
 

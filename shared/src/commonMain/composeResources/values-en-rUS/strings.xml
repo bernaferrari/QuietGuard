@@ -45,6 +45,14 @@
     <string name="menu_firewall">Firewall</string>
     <string name="status_enabled">Firewall enabled</string>
     <string name="status_disabled">Firewall disabled</string>
+    <string name="status_active">Firewall active</string>
+    <string name="status_updating">Firewall updating</string>
+    <string name="rules_paused">Rules paused</string>
+    <string name="status_paused">Firewall paused</string>
+    <string name="status_needs_attention">Firewall needs attention</string>
+    <string name="home_status_updating_body">QuietGuard is applying your firewall configuration.</string>
+    <string name="home_status_paused_body">Protection is temporarily paused. Your firewall request is still on.</string>
+    <string name="home_status_needs_attention_body">QuietGuard could not finish applying the latest configuration. The existing tunnel is retained and captured traffic cannot pass.</string>
     <string name="widget_firewall_enabled">Firewall ON</string>
     <string name="widget_firewall_disabled">Firewall OFF</string>
     <string name="widget_lockdown_enabled">Lockdown ON</string>

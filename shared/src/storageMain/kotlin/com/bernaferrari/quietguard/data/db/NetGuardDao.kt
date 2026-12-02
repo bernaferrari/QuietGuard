@@ -202,6 +202,9 @@ interface NetGuardDao {
     @Query("UPDATE access SET block = :block, allowed = -1 WHERE ID = :id")
     suspend fun setAccessBlock(id: Long, block: Int): Int
 
+    @Query("DELETE FROM access WHERE block < 0 AND time < :cutoff")
+    suspend fun pruneAccessHistory(cutoff: Long): Int
+
     @Query("DELETE FROM access") suspend fun deleteAllAccess()
 
     @Query("DELETE FROM access WHERE uid = :uid AND block < 0")
@@ -214,33 +217,11 @@ interface NetGuardDao {
     )
     suspend fun resetUsage(uid: Int)
 
-    @Query(
-        """
-        SELECT a.ID, a.uid, a.version, a.protocol, a.daddr, a.dport, a.time, a.allowed, a.block, a.sent, a.received, a.connections,
-               (SELECT COUNT(DISTINCT d.qname)
-                FROM dns d
-                WHERE d.resource IN (SELECT d1.resource FROM dns d1 WHERE d1.qname = a.daddr)) AS count
-        FROM access a
-        WHERE a.uid = :uid
-        ORDER BY a.time DESC
-        LIMIT :limit
-        """
-    )
-    suspend fun getAccessForUid(uid: Int, limit: Int): List<AccessWithCountRow>
+    @Query("SELECT * FROM access WHERE uid = :uid ORDER BY time DESC, ID DESC LIMIT :limit")
+    suspend fun getAccessForUid(uid: Int, limit: Int): List<AccessEntity>
 
-    @Query(
-        """
-        SELECT a.ID, a.uid, a.version, a.protocol, a.daddr, a.dport, a.time, a.allowed, a.block, a.sent, a.received, a.connections,
-               (SELECT COUNT(DISTINCT d.qname)
-                FROM dns d
-                WHERE d.resource IN (SELECT d1.resource FROM dns d1 WHERE d1.qname = a.daddr)) AS count
-        FROM access a
-        WHERE a.uid = :uid
-        ORDER BY a.time DESC
-        LIMIT :limit
-        """
-    )
-    fun observeAccessForUid(uid: Int, limit: Int): Flow<List<AccessWithCountRow>>
+    @Query("SELECT * FROM access WHERE uid = :uid ORDER BY time DESC, ID DESC LIMIT :limit")
+    fun observeAccessForUid(uid: Int, limit: Int): Flow<List<AccessEntity>>
 
     @Query("SELECT * FROM access WHERE block >= 0 ORDER BY uid")
     suspend fun getBlockedAccess(): List<AccessEntity>
@@ -348,21 +329,5 @@ interface NetGuardDao {
 
     @Query("DELETE FROM app") suspend fun deleteAllApps()
 }
-
-data class AccessWithCountRow(
-    @ColumnInfo(name = "ID") val id: Long,
-    val uid: Int,
-    val version: Int,
-    val protocol: Int,
-    val daddr: String,
-    val dport: Int,
-    val time: Long,
-    val allowed: Int?,
-    val block: Int,
-    val sent: Long?,
-    val received: Long?,
-    val connections: Int?,
-    val count: Long,
-)
 
 data class HostCount(val uid: Int, val count: Long)

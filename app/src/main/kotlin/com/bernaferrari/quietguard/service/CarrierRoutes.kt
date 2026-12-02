@@ -1,10 +1,11 @@
 package com.bernaferrari.quietguard.service
 
 import android.content.res.Configuration
-import com.bernaferrari.quietguard.IPUtil
+import android.net.IpPrefix
+import com.bernaferrari.quietguard.ipPrefix
 
 /** Carrier ranges excluded from the VPN when subnet routing is enabled. */
-internal fun carrierRouteExclusions(config: Configuration): List<IPUtil.CIDR> = buildList {
+internal fun carrierRouteExclusions(config: Configuration): List<IpPrefix> = buildList {
     if (
         config.mcc == 310 &&
             (config.mnc == 160 ||
@@ -21,10 +22,10 @@ internal fun carrierRouteExclusions(config: Configuration): List<IPUtil.CIDR> = 
                 config.mnc == 660 ||
                 config.mnc == 800)
     ) {
-        add(IPUtil.CIDR("66.94.2.0", 24))
-        add(IPUtil.CIDR("66.94.6.0", 23))
-        add(IPUtil.CIDR("66.94.8.0", 22))
-        add(IPUtil.CIDR("208.54.0.0", 16))
+        add(ipPrefix("66.94.2.0", 24))
+        add(ipPrefix("66.94.6.0", 23))
+        add(ipPrefix("66.94.8.0", 22))
+        add(ipPrefix("208.54.0.0", 16))
     }
 
     if (
@@ -49,18 +50,18 @@ internal fun carrierRouteExclusions(config: Configuration): List<IPUtil.CIDR> = 
                     config.mnc == 590)) ||
             (config.mcc == 312 && config.mnc == 770)
     ) {
-        add(IPUtil.CIDR("66.174.0.0", 16))
-        add(IPUtil.CIDR("66.82.0.0", 15))
-        add(IPUtil.CIDR("69.96.0.0", 13))
-        add(IPUtil.CIDR("70.192.0.0", 11))
-        add(IPUtil.CIDR("97.128.0.0", 9))
-        add(IPUtil.CIDR("174.192.0.0", 9))
-        add(IPUtil.CIDR("72.96.0.0", 9))
-        add(IPUtil.CIDR("75.192.0.0", 9))
-        add(IPUtil.CIDR("97.0.0.0", 10))
+        add(ipPrefix("66.174.0.0", 16))
+        add(ipPrefix("66.82.0.0", 15))
+        add(ipPrefix("69.96.0.0", 13))
+        add(ipPrefix("70.192.0.0", 11))
+        add(ipPrefix("97.128.0.0", 9))
+        add(ipPrefix("174.192.0.0", 9))
+        add(ipPrefix("72.96.0.0", 9))
+        add(ipPrefix("75.192.0.0", 9))
+        add(ipPrefix("97.0.0.0", 10))
     }
 
     if (config.mnc == 10 && config.mcc == 208) {
-        add(IPUtil.CIDR("10.151.0.0", 24))
+        add(ipPrefix("10.151.0.0", 24))
     }
 }

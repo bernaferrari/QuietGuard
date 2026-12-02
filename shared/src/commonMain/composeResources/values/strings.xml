@@ -50,6 +50,14 @@
     <string name="status_disabled">Firewall disabled</string>
     <string name="home_status_on_body">Apps connect only the way you allow.</string>
     <string name="home_status_off_body">Every app has unrestricted internet access.</string>
+    <string name="status_active">Firewall active</string>
+    <string name="status_updating">Firewall updating</string>
+    <string name="rules_paused">Rules paused</string>
+    <string name="status_paused">Firewall paused</string>
+    <string name="status_needs_attention">Firewall needs attention</string>
+    <string name="home_status_updating_body">QuietGuard is applying your firewall configuration.</string>
+    <string name="home_status_paused_body">Protection is temporarily paused. Your firewall request is still on.</string>
+    <string name="home_status_needs_attention_body">QuietGuard could not finish applying the latest configuration. The existing tunnel is retained and captured traffic cannot pass.</string>
     <string name="demo_mode_banner">Web demo — firewall and VPN are simulated</string>
     <string name="status_enabled_demo">Firewall enabled (demo)</string>
     <string name="demo_mode_hint">No real VPN is running. Install the Android app for actual protection.</string>
@@ -160,6 +168,10 @@
     <string name="menu_live">Live updates</string>
     <string name="menu_refresh">Refresh</string>
     <string name="menu_ok">OK</string>
+    <string name="menu_save">Save</string>
+    <string name="setting_socks5_remove_auth">Remove saved SOCKS5 credentials</string>
+    <string name="ui_select_shared_uid_app">Select app</string>
+    <string name="ui_shared_uid_app_message">This network identity is shared by multiple apps. Choose the app whose rule you want to change.</string>
     <string name="menu_cancel">Cancel</string>
     <string name="menu_resolve">Show names</string>
     <string name="menu_organization">Show organization</string>
@@ -535,4 +547,6 @@ Your internet traffic is not being sent to a remote VPN server.</string>
     <string name="color_style_muted">Muted</string>
     <string name="about_privacy_title">Privacy policy</string>
     <string name="about_privacy_summary">How QuietGuard handles your data</string>
+    <string name="setting_pcap_export">Export PCAP</string>
+    <string name="setting_pcap_delete">Delete PCAP</string>
 </resources>

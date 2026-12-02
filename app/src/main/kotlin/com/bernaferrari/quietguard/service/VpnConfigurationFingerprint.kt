@@ -3,11 +3,12 @@ package com.bernaferrari.quietguard.service
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.IpPrefix
 import java.net.InetAddress
 
 /** Captures the effective VPN configuration for safe tunnel-reuse decisions. */
 internal class VpnConfigurationFingerprint(connectivityManager: ConnectivityManager) {
-    private val activeNetwork: Network? = connectivityManager.activeNetwork
+    private val activeNetwork: Network? = connectivityManager.underlay()
     private val activeTransports: Set<Int> = activeNetwork
         ?.let(connectivityManager::getNetworkCapabilities)
         ?.let { capabilities ->
@@ -17,8 +18,11 @@ internal class VpnConfigurationFingerprint(connectivityManager: ConnectivityMana
         }
         .orEmpty()
     private var mtu = 0
+    private var metered: Boolean? = null
     private val addresses = ArrayList<String>()
     private val routes = ArrayList<String>()
+    private val excludedRoutes = ArrayList<IpPrefix>()
+    private val searchDomains = ArrayList<String>()
     private val dnsServers = ArrayList<InetAddress>()
     private val allowedApplications = ArrayList<String>()
     private val disallowedApplications = ArrayList<String>()
@@ -33,6 +37,18 @@ internal class VpnConfigurationFingerprint(connectivityManager: ConnectivityMana
 
     fun addRoute(address: String, prefixLength: Int) {
         routes.add("$address/$prefixLength")
+    }
+
+    fun excludeRoute(prefix: IpPrefix) {
+        excludedRoutes.add(prefix)
+    }
+
+    fun setMetered(value: Boolean) {
+        metered = value
+    }
+
+    fun addSearchDomain(domain: String) {
+        searchDomains.add(domain)
     }
 
     fun addDnsServer(address: InetAddress) {
@@ -53,7 +69,10 @@ internal class VpnConfigurationFingerprint(connectivityManager: ConnectivityMana
         mtu == other.mtu &&
         addresses.counts() == other.addresses.counts() &&
         routes.counts() == other.routes.counts() &&
-        dnsServers.counts() == other.dnsServers.counts() &&
+        excludedRoutes.counts() == other.excludedRoutes.counts() &&
+        metered == other.metered &&
+        searchDomains == other.searchDomains &&
+        dnsServers == other.dnsServers &&
         allowedApplications.counts() == other.allowedApplications.counts() &&
         disallowedApplications.counts() == other.disallowedApplications.counts()
 
@@ -63,7 +82,10 @@ internal class VpnConfigurationFingerprint(connectivityManager: ConnectivityMana
         mtu,
         addresses.counts(),
         routes.counts(),
-        dnsServers.counts(),
+        excludedRoutes.counts(),
+        metered,
+        searchDomains,
+        dnsServers,
         allowedApplications.counts(),
         disallowedApplications.counts(),
     ).hashCode()

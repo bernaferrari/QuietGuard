@@ -86,7 +86,7 @@ internal class SinkholeNotifications(
         manager.cancel(ERROR)
     }
 
-    fun showNewApplication(uid: Int, malware: Boolean) {
+    fun showNewApplication(uid: Int) {
         if (uid < 0 || uid == Process.myUid()) {
             return
         }
@@ -119,7 +119,7 @@ internal class SinkholeNotifications(
             val builder =
                 Notification.Builder(
                     context,
-                    if (malware) Notifications.CHANNEL_MALWARE else Notifications.CHANNEL_NOTIFY,
+                    Notifications.CHANNEL_NOTIFY,
                 )
             builder
                 .setSmallIcon(context.securityIcon())
@@ -127,15 +127,9 @@ internal class SinkholeNotifications(
                 .setColor(notificationColor)
                 .setAutoCancel(true)
 
-            if (malware) {
-                builder
-                    .setContentTitle(name)
-                    .setContentText(context.getString(R.string.msg_malware, name))
-            } else {
-                builder
-                    .setContentTitle(name)
-                    .setContentText(context.getString(R.string.msg_installed_n))
-            }
+            builder
+                .setContentTitle(name)
+                .setContentText(context.getString(R.string.msg_installed_n))
 
             builder
                 .setCategory(Notification.CATEGORY_STATUS)

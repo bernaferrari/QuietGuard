@@ -92,9 +92,9 @@ class TrafficScreenStateTest {
     @Test
     fun forwardingFiltersUseProtocolNumbers() {
         val udp =
-            ForwardingEntry(protocol = 17, dport = 53, raddr = "1.1.1.1", rport = 53, ruid = 0)
+            ForwardingEntry(id = 1, protocol = 17, dport = 53, raddr = "1.1.1.1", rport = 53, ruid = 0)
         val tcp =
-            ForwardingEntry(protocol = 6, dport = 443, raddr = "1.1.1.1", rport = 443, ruid = 0)
+            ForwardingEntry(id = 2, protocol = 6, dport = 443, raddr = "1.1.1.1", rport = 443, ruid = 0)
         val entries = UiAsyncState(data = listOf(udp, tcp), hasReceived = true)
 
         assertEquals(
@@ -109,8 +109,9 @@ class TrafficScreenStateTest {
         )
     }
 
-    private fun dnsEntry(time: Long, ttl: Int) =
+    private fun dnsEntry(time: Long, ttl: Long) =
         DnsEntry(
+            id = time,
             time = time,
             qname = "example.com",
             aname = "example.com",

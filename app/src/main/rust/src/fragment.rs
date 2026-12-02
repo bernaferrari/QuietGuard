@@ -37,9 +37,17 @@ pub(crate) struct Reassembler {
 }
 
 impl Reassembler {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn expire(&mut self) {
         self.entries
             .retain(|_, entry| entry.last_seen.elapsed() < TIMEOUT);
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.expire();
         let (key, prefix, offset, more, payload) = fragment_parts(bytes)?;
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
             return None;

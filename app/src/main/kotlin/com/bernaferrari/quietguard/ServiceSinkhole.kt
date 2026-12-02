@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.InetAddresses
+import android.net.IpPrefix
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -22,12 +24,16 @@ import android.os.Process
 import android.os.SystemClock
 import android.telephony.TelephonyManager
 import android.text.TextUtils
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.data.db.ForwardEntity
 import com.bernaferrari.quietguard.data.preferences
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
+import com.bernaferrari.quietguard.platform.Socks5CredentialStore
 import com.bernaferrari.quietguard.netguard.NativePcapConfig
 import com.bernaferrari.quietguard.netguard.NativeSocks5Config
 import com.bernaferrari.quietguard.netguard.capabilities
@@ -47,8 +53,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
+
 class ServiceSinkhole : VpnService() {
     @Volatile private var destroying = false
+    private val terminalLock = Any()
 
     private var registeredUser = false
     private var registeredIdleState = false
@@ -57,11 +65,12 @@ class ServiceSinkhole : VpnService() {
 
     private var registeredInteractiveState = false
 
-    private var state = State.none
-    private var userForeground = true
-    private var lastConnected = false
-    private var lastMetered = true
-    private var lastInteractive = false
+    @Volatile private var state = State.none
+    @Volatile private var nativeGeneration = 0L
+    @Volatile private var userForeground = true
+    @Volatile private var lastConnected = false
+    @Volatile private var lastMetered = true
+    @Volatile private var lastInteractive = false
 
     private var removePrefsListener: (() -> Unit)? = null
 
@@ -83,7 +92,7 @@ class ServiceSinkhole : VpnService() {
                     prefs.getBoolean("unmetered_4g", false)
             },
             onReload = { reason -> reload(reason, this, false) },
-            onStart = { start("call state", this) },
+            onStart = { resumeAfterCall(this) },
             onTemporaryStop = { stop("call state", this, true) },
         )
     }
@@ -97,9 +106,12 @@ class ServiceSinkhole : VpnService() {
     }
     private val domainLists by lazy { SinkholeDomainLists(this, prefs) }
 
-    private var lastBuilder: TrackingVpnBuilder? = null
-    private var vpn: ParcelFileDescriptor? = null
-    private var temporarilyStopped = false
+    @Volatile private var lastBuilder: TrackingVpnBuilder? = null
+    private val tunnelOwner = TunnelOwner<ParcelFileDescriptor>(::stopVPN)
+    private val vpn: ParcelFileDescriptor?
+        get() = tunnelOwner.current
+    private var protectionOwner = 0L
+    @Volatile private var temporarilyStopped = false
 
     private val allowedUids = HashSet<Int>()
     private val knownUids = HashSet<Int>()
@@ -144,18 +156,17 @@ class ServiceSinkhole : VpnService() {
 
     private lateinit var nativeEngine: NativeVpnEngineController
 
-    private val nativeCallbacks by lazy {
-        NativeVpnCallbacks(
-            uidFor = ::getUidQ,
-            addressAllowed = ::isAddressAllowed,
-            domainBlocked = ::isDomainBlocked,
-            packetLogger = ::logPacket,
-            dnsRecorder = ::dnsResolved,
-            socketProtector = ::protect,
-            usageRecorder = ::accountUsage,
-            exitReporter = { nativeExit(it) },
-        )
-    }
+    private fun nativeCallbacks(generation: Long) = NativeVpnCallbacks(
+        uidFor = ::getUidQ,
+        addressAllowed = ::isAddressAllowed,
+        domainBlocked = ::isDomainBlocked,
+        packetLogger = ::logPacket,
+        dnsRecorder = ::dnsResolved,
+        socketProtector = ::protect,
+        usageRecorder = ::accountUsage,
+        exitReporter = { nativeExit(generation, it) },
+    )
+
 
     private fun handleCommandIntent(intent: Intent) {
         val cmd = getCommandExtra(intent) ?: return
@@ -169,8 +180,22 @@ class ServiceSinkhole : VpnService() {
                 (Process.myUid() / 100000),
         )
 
+        if (destroying) {
+            Log.i(TAG, "Command $cmd ignored because the service is terminal")
+            return
+        }
+
         if (cmd != Command.stop && !userForeground) {
             Log.i(TAG, "Command $cmd ignored for background user")
+            return
+        }
+
+        if (
+            cmd == Command.start &&
+                intent.getBooleanExtra(EXTRA_CALL_RESUME, false) &&
+                !prefs.getBoolean(PreferenceKeys.ENABLED)
+        ) {
+            Log.i(TAG, "Queued call resume ignored because the firewall is disabled")
             return
         }
 
@@ -180,6 +205,10 @@ class ServiceSinkhole : VpnService() {
             temporarilyStopped = false
         } else if (cmd == Command.reload && temporarilyStopped) {
             Log.i(TAG, "Command $cmd ignored because of temporary stop")
+            return
+        }
+        if (cmd == Command.reload && !prefs.getBoolean(PreferenceKeys.ENABLED)) {
+            Log.i(TAG, "Command $cmd ignored because the firewall is disabled")
             return
         }
 
@@ -208,7 +237,7 @@ class ServiceSinkhole : VpnService() {
             }
         }
 
-        val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
+        val tm = getSystemService(TelephonyManager::class.java)
         if (prefs.getBoolean("disable_on_call", false)) {
             if (tm != null) {
                 Log.i(TAG, "Starting listening for call states")
@@ -221,28 +250,22 @@ class ServiceSinkhole : VpnService() {
             }
         }
 
-        if (cmd == Command.start || cmd == Command.reload || cmd == Command.stop) {
-            val watchdog = prefs.getString("watchdog", "0")?.toIntOrNull() ?: 0
-            val enabled = prefs.getBoolean("enabled", false)
-            WorkScheduler.scheduleWatchdog(
-                this@ServiceSinkhole,
-                watchdog,
-                enabled && cmd != Command.stop,
-            )
-        }
-
         try {
             when (cmd) {
                 Command.run -> Unit
-                Command.start -> start()
+                Command.start -> {
+                    start()
+                    synchronized(terminalLock) {
+                        if (!destroying) prefs.putBoolean("enabled", true)
+                    }
+                    Widgets.updateFirewall(this@ServiceSinkhole)
+                }
                 Command.reload -> reload(intent.getBooleanExtra(EXTRA_INTERACTIVE, false))
                 Command.stop -> stop(temporarilyStopped)
                 Command.stats -> {
                     statsHandler.restart()
                 }
 
-                Command.householding -> householding(intent)
-                Command.watchdog -> watchdog(intent)
                 else -> Log.e(TAG, "Unknown command=$cmd")
             }
 
@@ -281,58 +304,107 @@ class ServiceSinkhole : VpnService() {
             Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
 
             if (cmd == Command.start || cmd == Command.reload) {
-                if (VpnService.prepare(this@ServiceSinkhole) == null) {
-                    Log.w(TAG, "VPN prepared connected=$lastConnected")
-                    if (lastConnected && ex !is StartFailedException) {
-                        if (!Util.isPlayStoreInstall(this@ServiceSinkhole)) {
-                            showErrorNotification(ex.toString())
-                        }
-                    }
+                val preparedTunnelRetained =
+                    vpn != null &&
+                        prefs.getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false) &&
+                        VpnService.prepare(this@ServiceSinkhole) == null
+                if (!preparedTunnelRetained) {
+                    cleanupFailedStart()
+                    showErrorNotification(ex.localizedMessage ?: getString(R.string.msg_start_failed))
+                    stopSelf()
                 } else {
-                    showErrorNotification(ex.toString())
-
-                    if (ex !is StartFailedException) {
-                        prefs.putBoolean("enabled", false)
-                        Widgets.updateFirewall(this@ServiceSinkhole)
-                    }
+                    // A routed, still-authorized tunnel is owned: keep it as a fail-closed guard
+                    // and leave the durable request enabled. Recovery requires a later reload.
+                    retainTunnelAfterFailure(ex)
                 }
             } else {
-                showErrorNotification(ex.toString())
+                showErrorNotification(ex.localizedMessage ?: ex.toString())
             }
         }
+    }
+
+    private fun publishProtection(state: ProtectionState) {
+        ProtectionStateReporter.publish(protectionOwner, state)
+        Widgets.updateFirewall(this)
+    }
+
+    private fun retireProtection() {
+        ProtectionStateReporter.retire(protectionOwner)
+        Widgets.updateFirewall(this)
+    }
+
+    private fun enterWaitingState() {
+        if (state != State.none) {
+            Log.d(TAG, "Stop foreground state=$state")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        startForeground(NOTIFY_WAITING, foregroundNotifications.waiting())
+        state = State.waiting
+        publishProtection(ProtectionState.Updating)
+        Log.d(TAG, "Start foreground state=$state")
+    }
+
+    private fun retainTunnelAfterFailure(error: Throwable) {
+        try {
+            if (::nativeEngine.isInitialized) stopNative()
+        } catch (stopError: Throwable) {
+            Log.w(TAG, "Could not stop native engine after tunnel failure", stopError)
+        }
+        lastBuilder = null
+        // The retained guard tunnel must remain cancellable/repairable from the UI even when the
+        // failure happened during first activation, before the normal post-success enabled write.
+        synchronized(terminalLock) {
+            if (!destroying) prefs.putBoolean(PreferenceKeys.ENABLED, true)
+        }
+        startForeground(NOTIFY_WAITING, foregroundNotifications.waiting())
+        state = State.waiting
+        publishProtection(ProtectionState.NeedsAttention)
+        showErrorNotification(error.localizedMessage ?: getString(R.string.msg_start_failed))
+        Widgets.updateFirewall(this)
     }
 
     private fun start() {
-        if (vpn == null) {
-            if (state != State.none) {
-                Log.d(TAG, "Stop foreground state=$state")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
-            startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
-            state = State.enforcing
-            Log.d(TAG, "Start foreground state=$state")
+        check(
+            prefs.getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false) &&
+                VpnService.prepare(this) == null
+        ) { "VPN disclosure or system consent is missing" }
 
-            val listRule = Rule.getRules(true, this@ServiceSinkhole)
-            val listAllowed = getAllowedRules(listRule)
-
-            lastBuilder = getBuilder(listAllowed, listRule)
-            vpn = startVPN(lastBuilder!!)
-            if (vpn == null) {
-                throw StartFailedException(getString((R.string.msg_start_failed)))
-            }
-
-            startNative(vpn!!, listAllowed, listRule)
-
-            removeWarningNotifications()
-            foregroundNotifications.updateEnforcing(
-                listAllowed.size,
-                listRule.size,
-                domainLists.blockedCount(),
-            )
+        // A retained tunnel means startup already got past establish. Repair the worker on it,
+        // rather than reporting the durable request as satisfied while nothing is forwarding.
+        if (vpn != null) {
+            if (state != State.enforcing) reload(false)
+            return
         }
+
+        enterWaitingState()
+
+        val listRule = Rule.getRules(true, this@ServiceSinkhole)
+        val listAllowed = getAllowedRules(listRule)
+        val builder = getBuilder(listAllowed, listRule)
+        val established =
+            tunnelOwner.replace {
+                startVPN(builder) ?: throw StartFailedException(getString(R.string.msg_start_failed))
+            }
+
+        startNative(established, listAllowed, listRule)
+        lastBuilder = builder
+        startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
+        state = State.enforcing
+        publishProtection(ProtectionState.Active)
+
+        removeWarningNotifications()
+        foregroundNotifications.updateEnforcing(
+            listAllowed.size,
+            listRule.size,
+            domainLists.blockedCount(),
+        )
     }
 
     private fun reload(interactive: Boolean) {
+        check(
+            prefs.getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false) &&
+                VpnService.prepare(this) == null
+        ) { "VPN disclosure or system consent is missing" }
         val listRule = Rule.getRules(true, this@ServiceSinkhole)
 
         if (interactive) {
@@ -351,36 +423,32 @@ class ServiceSinkhole : VpnService() {
             }
         }
 
-        if (state != State.enforcing) {
-            if (state != State.none) {
-                Log.d(TAG, "Stop foreground state=$state")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
-            startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
-            state = State.enforcing
-            Log.d(TAG, "Start foreground state=$state")
-        }
+        enterWaitingState()
+        // Quiesce forwarding before any configuration can fail. The TUN itself intentionally
+        // remains open, so captured routes fail closed while replacement configuration is built.
+        stopNative()
+        val previousBuilder = lastBuilder
+        lastBuilder = null
 
         val listAllowed = getAllowedRules(listRule)
         val builder = getBuilder(listAllowed, listRule)
-
-        if (vpn != null && prefs.getBoolean("filter", false) && builder == lastBuilder) {
-            Log.i(TAG, "Native restart")
-            stopNative()
-        } else {
-            lastBuilder = builder
-            vpn?.let {
-                stopNative()
-                stopVPN(it)
+        val reuse = vpn != null && builder == previousBuilder
+        val established =
+            if (reuse) {
+                Log.i(TAG, "Native restart")
+                vpn!!
+            } else {
+                tunnelOwner.replace {
+                    startVPN(builder)
+                        ?: throw StartFailedException(getString(R.string.msg_start_failed))
+                }
             }
-            vpn = startVPN(builder)
-        }
 
-        if (vpn == null) {
-            throw StartFailedException(getString((R.string.msg_start_failed)))
-        }
-
-        startNative(vpn!!, listAllowed, listRule)
+        startNative(established, listAllowed, listRule)
+        lastBuilder = builder
+        startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
+        state = State.enforcing
+        publishProtection(ProtectionState.Active)
 
         removeWarningNotifications()
         foregroundNotifications.updateEnforcing(
@@ -392,12 +460,23 @@ class ServiceSinkhole : VpnService() {
 
     private fun stop(temporary: Boolean) {
         if (vpn != null) {
-            stopNative()
-            stopVPN(vpn!!)
-            vpn = null
-            unprepare()
+            try {
+                stopNative()
+            } catch (stopError: Throwable) {
+                Log.w(TAG, "Could not stop native engine cleanly", stopError)
+            } finally {
+                tunnelOwner.release()
+                unprepare()
+            }
         }
-        if (state == State.enforcing && !temporary) {
+        if (temporary) {
+            startForeground(NOTIFY_WAITING, foregroundNotifications.waiting())
+            state = State.waiting
+            publishProtection(ProtectionState.Paused)
+            return
+        }
+        publishProtection(ProtectionState.Off)
+        if (state == State.enforcing || state == State.waiting) {
             Log.d(TAG, "Stop foreground state=$state")
             foregroundNotifications.resetCounts()
 
@@ -410,35 +489,6 @@ class ServiceSinkhole : VpnService() {
             } else {
                 state = State.none
                 stopSelf()
-            }
-        }
-    }
-
-    private fun householding(intent: Intent) {
-        val retentionDays =
-            (prefs.getString("log_retention_days", "3")?.toIntOrNull() ?: 3).coerceIn(0, 365)
-        if (retentionDays > 0) {
-            val cutoffTime = Date().time - retentionDays * 24L * 3600L * 1000L
-            AndroidFirewallDatabase.getInstance(this@ServiceSinkhole).cleanupLog(cutoffTime)
-        } else {
-            Log.i(TAG, "Log cleanup disabled by preference")
-        }
-
-        AndroidFirewallDatabase.getInstance(this@ServiceSinkhole).cleanupDns()
-
-        if (
-            !Util.isPlayStoreInstall(this@ServiceSinkhole) &&
-                prefs.getBoolean(PreferenceKeys.UPDATE_CHECK, PreferenceKeys.UPDATE_CHECK_DEFAULT)
-        ) {
-            scheduleUpdateCheck(this, reportResult = false)
-        }
-    }
-
-    private fun watchdog(intent: Intent) {
-        if (vpn == null) {
-            if (prefs.getBoolean("enabled", false)) {
-                Log.e(TAG, "Service was killed")
-                start()
             }
         }
     }
@@ -473,7 +523,7 @@ class ServiceSinkhole : VpnService() {
                 MAX_STATS_FREQUENCY_MS,
             )
         val samples =
-            (prefs.getString("stats_samples", "90")?.toLongOrNull() ?: 90).coerceIn(
+            (prefs.getString("stats_samples", PreferenceKeys.STATS_SAMPLES_DEFAULT)?.toLongOrNull() ?: 90).coerceIn(
                 MIN_STATS_SAMPLES,
                 MAX_STATS_SAMPLES,
             )
@@ -631,9 +681,30 @@ class ServiceSinkhole : VpnService() {
         val ip6 = prefs.getBoolean("ip6", true)
         val filter = prefs.getBoolean("filter", false)
         val system = prefs.getBoolean("manage_system", false)
+        val allowedNames = listAllowed.mapNotNull { it.packageName }.toSet()
+        val candidates = BasicModeSelection.blockedCandidates(
+            rules = listRule.map { rule ->
+                BasicModeRule(rule.packageName, rule.pkg, rule.apply, rule.system)
+            },
+            manageSystem = system,
+            allowedPackages = allowedNames,
+        )
 
         val builder = TrackingVpnBuilder()
         builder.setSession(getString(R.string.app_name))
+        val routedCandidates = if (filter) {
+            0
+        } else {
+            candidates.count { name ->
+                try {
+                    builder.addAllowedApplication(name)
+                    true
+                } catch (_: PackageManager.NameNotFoundException) {
+                    false
+                }
+            }
+        }
+        val captureTraffic = filter || routedCandidates > 0
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(Util.isMeteredNetwork(this))
@@ -650,7 +721,7 @@ class ServiceSinkhole : VpnService() {
             builder.addAddress(vpn6, 128)
         }
 
-        if (filter) {
+        if (filter && captureTraffic) {
             for (dns in getDns(this@ServiceSinkhole)) {
                 if (ip6 || dns is Inet4Address) {
                     Log.i(TAG, "Using DNS=$dns")
@@ -661,7 +732,7 @@ class ServiceSinkhole : VpnService() {
 
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val active = cm.activeNetwork
+            val active = cm.underlay()
             val props = if (active == null) null else cm.getLinkProperties(active)
             val domain = props?.domains
             if (domain != null) {
@@ -672,71 +743,31 @@ class ServiceSinkhole : VpnService() {
             Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
         }
 
-        if (subnet) {
-            val listExclude = ArrayList<IPUtil.CIDR>()
-            listExclude.add(IPUtil.CIDR("127.0.0.0", 8))
+        if (subnet && captureTraffic) {
+            val exclusions = buildList {
+                add(ipPrefix("127.0.0.0", 8))
 
-            if (tethering && !lan) {
-                listExclude.add(IPUtil.CIDR("192.168.42.0", 23))
-                listExclude.add(IPUtil.CIDR("192.168.44.0", 24))
-                listExclude.add(IPUtil.CIDR("192.168.49.0", 24))
+                if (tethering && !lan) {
+                    add(ipPrefix("192.168.42.0", 23))
+                    add(ipPrefix("192.168.44.0", 24))
+                    add(ipPrefix("192.168.49.0", 24))
 
-                try {
-                    val nis = NetworkInterface.getNetworkInterfaces()
-                    if (nis != null) {
-                        while (nis.hasMoreElements()) {
-                            val ni = nis.nextElement()
-                            if (
-                                ni != null &&
-                                    !ni.isLoopback &&
-                                    ni.isUp &&
-                                    ni.name != null &&
-                                    ni.name.startsWith("ap_br_wlan")
-                            ) {
-                                val ias = ni.interfaceAddresses
-                                if (ias != null) {
-                                    for (ia in ias) {
-                                        if (ia.address is Inet4Address) {
-                                            val host = ia.address.hostAddress
-                                            if (host != null) {
-                                                listExclude.add(IPUtil.CIDR(host, 24))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (ex: Throwable) {
-                    Log.e(TAG, ex.toString())
-                }
-            }
-
-            if (lan) {
-                listExclude.add(IPUtil.CIDR("10.0.0.0", 8))
-                listExclude.add(IPUtil.CIDR("172.16.0.0", 12))
-                listExclude.add(IPUtil.CIDR("192.168.0.0", 16))
-            }
-
-            if (!filter) {
-                for (dns in getDns(this@ServiceSinkhole)) {
-                    if (dns is Inet4Address) {
-                        val host = dns.hostAddress
-                        if (host != null) {
-                            listExclude.add(IPUtil.CIDR(host, 32))
-                        }
-                    }
-                }
-
-                val dnsSpecifier = Util.getPrivateDnsSpecifier(this@ServiceSinkhole)
-                if (!dnsSpecifier.isNullOrEmpty()) {
                     try {
-                        Log.i(TAG, "Resolving private dns=$dnsSpecifier")
-                        for (pdns in InetAddress.getAllByName(dnsSpecifier)) {
-                            if (pdns is Inet4Address) {
-                                val host = pdns.hostAddress
-                                if (host != null) {
-                                    listExclude.add(IPUtil.CIDR(host, 32))
+                        val nis = NetworkInterface.getNetworkInterfaces()
+                        if (nis != null) {
+                            while (nis.hasMoreElements()) {
+                                val ni = nis.nextElement()
+                                if (
+                                    ni != null &&
+                                        !ni.isLoopback &&
+                                        ni.isUp &&
+                                        ni.name != null &&
+                                        ni.name.startsWith("ap_br_wlan")
+                                ) {
+                                    for (ia in ni.interfaceAddresses.orEmpty()) {
+                                        val host = (ia.address as? Inet4Address)?.hostAddress
+                                        if (host != null) add(ipPrefix(host, 24))
+                                    }
                                 }
                             }
                         }
@@ -744,83 +775,46 @@ class ServiceSinkhole : VpnService() {
                         Log.e(TAG, ex.toString())
                     }
                 }
+
+                if (lan) {
+                    add(ipPrefix("10.0.0.0", 8))
+                    add(ipPrefix("172.16.0.0", 12))
+                    add(ipPrefix("192.168.0.0", 16))
+                }
+
+                addAll(carrierRouteExclusions(resources.configuration))
+                add(ipPrefix("224.0.0.0", 3))
             }
 
-            listExclude.addAll(carrierRouteExclusions(resources.configuration))
-
-            listExclude.add(IPUtil.CIDR("224.0.0.0", 3))
-
-            listExclude.sort()
-
-            try {
-                var start = InetAddress.getByName("0.0.0.0")
-                for (exclude in listExclude) {
-                    val excludeStart = exclude.getStart() ?: continue
-                    val excludeEnd = exclude.getEnd() ?: continue
-                    Log.i(
-                        TAG,
-                        "Exclude " + excludeStart.hostAddress + "..." + excludeEnd.hostAddress,
-                    )
-                    val before = IPUtil.minus1(excludeStart) ?: continue
-                    for (include in IPUtil.toCIDR(start, before)) {
-                        val address = include.address ?: continue
-                        try {
-                            builder.addRoute(address, include.prefix)
-                        } catch (ex: Throwable) {
-                            Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                        }
-                    }
-                    start = IPUtil.plus1(excludeEnd) ?: start
+            builder.addRoute("0.0.0.0", 0)
+            for (prefix in exclusions.distinct()) {
+                try {
+                    builder.excludeRoute(prefix)
+                } catch (ex: Throwable) {
+                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
                 }
-                val end = if (lan) "255.255.255.254" else "255.255.255.255"
-                for (include in IPUtil.toCIDR("224.0.0.0", end)) {
-                    val address = include.address ?: continue
-                    try {
-                        builder.addRoute(address, include.prefix)
-                    } catch (ex: Throwable) {
-                        Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                    }
-                }
-            } catch (ex: UnknownHostException) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
             }
-        } else {
+        } else if (captureTraffic) {
             builder.addRoute("0.0.0.0", 0)
         }
 
-        Log.i(TAG, "IPv6=$ip6")
-        if (ip6) {
-            builder.addRoute("2000::", 3)
+        Log.i(TAG, "IPv6=$ip6 capture=$captureTraffic")
+        if (captureTraffic) {
+            builder.allowFamily(OsConstants.AF_INET)
+            if (ip6) {
+                builder.addRoute("::", 0)
+                builder.allowFamily(OsConstants.AF_INET6)
+            }
+        } else {
+            builder.allowFamily(OsConstants.AF_INET)
+            builder.allowFamily(OsConstants.AF_INET6)
         }
 
         val mtu = capabilities().mtu.toInt()
         Log.i(TAG, "MTU=$mtu")
         builder.setMtu(mtu)
 
-        if (lastConnected && !filter) {
-            val mapDisallowed = HashMap<String, Rule>()
-            for (rule in listRule) {
-                rule.packageName?.let { mapDisallowed[it] = rule }
-            }
-            for (rule in listAllowed) {
-                rule.packageName?.let { mapDisallowed.remove(it) }
-            }
-            for (packageName in mapDisallowed.keys) {
-                try {
-                    builder.addAllowedApplication(packageName)
-                    Log.i(TAG, "Sinkhole $packageName")
-                } catch (ex: PackageManager.NameNotFoundException) {
-                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                }
-            }
-            if (mapDisallowed.isEmpty()) {
-                try {
-                    builder.addAllowedApplication(packageName)
-                } catch (ex: PackageManager.NameNotFoundException) {
-                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                }
-            }
-        } else if (filter) {
+        if (filter) {
             try {
                 builder.addDisallowedApplication(packageName)
             } catch (ex: PackageManager.NameNotFoundException) {
@@ -859,7 +853,6 @@ class ServiceSinkhole : VpnService() {
         if (filter) {
             prepareUidAllowed(listAllowed, listRule)
             prepareHostsBlocked()
-            prepareMalwareList()
             prepareUidIPFilters(null)
             prepareForwarding()
         } else {
@@ -881,12 +874,13 @@ class ServiceSinkhole : VpnService() {
         if (log || filter) {
             val rcode = prefs.getString("rcode", "3")?.toIntOrNull() ?: 3
             if (prefs.getBoolean("socks5_enabled", false)) {
+                val credentials = Socks5CredentialStore.read(this@ServiceSinkhole)
                 nativeEngine.configureSocks5(
                     NativeSocks5Config(
                         prefs.getString("socks5_addr", "") ?: "",
                         prefs.getString("socks5_port", "0")?.toIntOrNull() ?: 0,
-                        prefs.getString("socks5_username", "") ?: "",
-                        prefs.getString("socks5_password", "") ?: "",
+                        credentials.first,
+                        credentials.second,
                     )
                 )
             } else {
@@ -894,11 +888,7 @@ class ServiceSinkhole : VpnService() {
             }
 
             Log.i(TAG, "Starting UniFFI tunnel engine")
-            nativeEngine.start(
-                vpn.fd,
-                withPolicyRead { ForwardKey(17, 53) in mapForward },
-                rcode,
-            )
+            nativeEngine.start(vpn.fd, rcode, nativeCallbacks(++nativeGeneration))
             Log.i(TAG, "Started tunnel thread")
         }
     }
@@ -906,6 +896,7 @@ class ServiceSinkhole : VpnService() {
     private fun stopNative() {
         Log.i(TAG, "Stop native")
 
+        nativeGeneration++
         nativeEngine.stop()
         Log.i(TAG, "Stopped tunnel thread")
     }
@@ -931,8 +922,6 @@ class ServiceSinkhole : VpnService() {
     }
 
     private fun prepareHostsBlocked() = domainLists.refreshHosts()
-
-    private fun prepareMalwareList() = domainLists.refreshMalware()
 
     private fun prepareUidIPFilters(dname: String?) {
         withPolicyWrite {
@@ -1037,8 +1026,8 @@ class ServiceSinkhole : VpnService() {
 
     private fun isLockedDown(metered: Boolean): Boolean {
         var lockdown = prefs.getBoolean("lockdown", false)
-        val lockdownWifi = prefs.getBoolean("lockdown_wifi", true)
-        val lockdownOther = prefs.getBoolean("lockdown_other", true)
+        val lockdownWifi = prefs.getBoolean(PreferenceKeys.LOCKDOWN_WIFI)
+        val lockdownOther = prefs.getBoolean(PreferenceKeys.LOCKDOWN_OTHER)
         if (metered) {
             if (!lockdownOther) lockdown = false
         } else {
@@ -1052,9 +1041,7 @@ class ServiceSinkhole : VpnService() {
 
         val wifi = Util.isWifiActive(this)
         var metered = Util.isMeteredNetwork(this)
-        val useMetered = prefs.getBoolean("use_metered", false)
-        val ssidHomes = prefs.getStringSet("wifi_homes", emptySet()).toMutableSet()
-        val ssidNetwork = Util.getWifiSSID(this)
+        val useMetered = prefs.getBoolean(PreferenceKeys.USE_METERED)
         val generation = Util.getNetworkGeneration(this)
         val unmetered2g = prefs.getBoolean("unmetered_2g", false)
         val unmetered3g = prefs.getBoolean("unmetered_3g", false)
@@ -1064,26 +1051,18 @@ class ServiceSinkhole : VpnService() {
         val eu = prefs.getBoolean("eu_roaming", false)
         val tethering = prefs.getBoolean("tethering", false)
         val filter = prefs.getBoolean("filter", false)
+        val manageSystem = prefs.getBoolean("manage_system", false)
 
         lastConnected = Util.isConnected(this@ServiceSinkhole)
 
         val orgMetered = metered
         val orgRoaming = roaming
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            ssidHomes.clear()
+        if (!lastConnected) {
+            metered = true
         }
-
         if (wifi && !useMetered) {
             metered = false
-        }
-        if (
-            wifi &&
-                ssidHomes.isNotEmpty() &&
-                !(ssidHomes.contains(ssidNetwork) || ssidHomes.contains('"' + ssidNetwork + '"'))
-        ) {
-            metered = true
-            Log.i(TAG, "!@home=$ssidNetwork homes=" + TextUtils.join(",", ssidHomes))
         }
         if (unmetered2g && "2G" == generation) metered = false
         if (unmetered3g && "3G" == generation) metered = false
@@ -1102,10 +1081,6 @@ class ServiceSinkhole : VpnService() {
                 lastConnected +
                 " wifi=" +
                 wifi +
-                " home=" +
-                TextUtils.join(",", ssidHomes) +
-                " network=" +
-                ssidNetwork +
                 " metered=" +
                 metered +
                 "/" +
@@ -1126,22 +1101,40 @@ class ServiceSinkhole : VpnService() {
                 lockdown,
         )
 
-        if (lastConnected) {
-            for (rule in listRule) {
-                val blocked = if (metered) rule.other_blocked else rule.wifi_blocked
-                val screen = if (metered) rule.screen_other else rule.screen_wifi
-                if (
-                    (!blocked || (screen && lastInteractive)) &&
-                        (!metered || !(rule.roaming && roaming)) &&
-                        (!lockdown || rule.lockdown)
-                ) {
-                    listAllowed.add(rule)
-                }
+        for (rule in listRule) {
+            if (!rule.pkg || !rule.apply || (!manageSystem && rule.system)) continue
+            val blocked = if (metered) rule.other_blocked else rule.wifi_blocked
+            val screen = if (metered) rule.screen_other else rule.screen_wifi
+            if (
+                (!blocked || (screen && lastInteractive)) &&
+                    (!metered || !(rule.roaming && roaming)) &&
+                    (!lockdown || rule.lockdown)
+            ) {
+                listAllowed.add(rule)
             }
         }
 
         Log.i(TAG, "Allowed ${listAllowed.size} of ${listRule.size}")
         return listAllowed
+    }
+
+    private fun cleanupFailedStart() {
+        if (vpn != null) {
+            try {
+                stopNative()
+            } catch (cleanupError: Throwable) {
+                Log.w(TAG, "Failed-start native cleanup failed", cleanupError)
+            } finally {
+                tunnelOwner.release()
+                unprepare()
+            }
+        }
+        lastBuilder = null
+        state = State.none
+        prefs.putBoolean("enabled", false)
+        publishProtection(ProtectionState.Off)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        Widgets.updateFirewall(this)
     }
 
     private fun stopVPN(pfd: ParcelFileDescriptor) {
@@ -1153,13 +1146,19 @@ class ServiceSinkhole : VpnService() {
         }
     }
 
-    private fun nativeExit(reason: String?) {
+    private fun nativeExit(generation: Long, reason: String?) {
         Log.w(TAG, "Native exit reason=$reason")
-        if (reason != null) {
-            showErrorNotification(reason)
-
-            prefs.putBoolean("enabled", false)
-            Widgets.updateFirewall(this)
+        if (reason == null || destroying || !::commandHandler.isInitialized) return
+        commandHandler.post {
+            if (!destroying && generation == nativeGeneration) {
+                if (vpn == null) {
+                    cleanupFailedStart()
+                    showErrorNotification(reason)
+                    stopSelf()
+                } else {
+                    retainTunnelAfterFailure(IllegalStateException(reason))
+                }
+            }
         }
     }
 
@@ -1173,21 +1172,10 @@ class ServiceSinkhole : VpnService() {
             Log.i(TAG, "New IP $rr")
             prepareUidIPFilters(rr.QName)
         }
-        if (rr.uid > 0 && !TextUtils.isEmpty(rr.AName)) {
-            val malware = domainLists.isMalware(requireNotNull(rr.AName))
-
-            if (malware) {
-                val notified = prefs.getBoolean("malware.${rr.uid}", false)
-                if (!notified) {
-                    prefs.putBoolean("malware.${rr.uid}", true)
-                    notifications.showNewApplication(rr.uid, true)
-                }
-            }
-        }
     }
 
     private fun isDomainBlocked(name: String): Boolean {
-        return domainLists.isBlocked(name)
+        return domainLists.isBlocked(name.trimEnd('.').lowercase(java.util.Locale.ROOT))
     }
 
     @TargetApi(Build.VERSION_CODES.Q)
@@ -1221,16 +1209,26 @@ class ServiceSinkhole : VpnService() {
     }
 
     private fun isAddressAllowed(packet: Packet): Allowed? {
+        if (packet.version == 6 && !prefs.getBoolean("ip6", true)) {
+            packet.allowed = false
+            if (prefs.getBoolean("log", false)) logPacket(packet)
+            return null
+        }
         val allowed = withPolicyRead {
             packet.allowed = false
             if (prefs.getBoolean("filter", false)) {
-                if (packet.protocol == 17 && !prefs.getBoolean(PreferenceKeys.FILTER_UDP)) {
+                if (packet.uid < 0) {
+                    Log.w(TAG, "Blocking unresolved owner $packet")
+                } else if (packet.protocol == 17 && !prefs.getBoolean(PreferenceKeys.FILTER_UDP)) {
                     packet.allowed = true
                     Log.i(TAG, "Allowing UDP $packet")
                 } else if (
-                    (packet.uid < 2000 || BuildConfig.PLAY_STORE_RELEASE) &&
-                        packet.uid !in knownUids &&
-                        isSupported(packet.protocol)
+                    UnknownUidPolicy.allowsUnknownUid(
+                        uid = packet.uid,
+                        knownUid = packet.uid in knownUids,
+                        playStoreRelease = BuildConfig.PLAY_STORE_RELEASE,
+                        supportedProtocol = isSupported(packet.protocol),
+                    )
                 ) {
                     packet.allowed = true
                     Log.w(TAG, "Allowing unknown system $packet")
@@ -1429,20 +1427,21 @@ class ServiceSinkhole : VpnService() {
     private val packageChangedReceiver by lazy {
         SinkholePackageChangeReceiver(
             preferences = { prefs },
-            onNewApplication = { uid -> notifications.showNewApplication(uid, false) },
+            onNewApplication = { uid -> notifications.showNewApplication(uid) },
             onReload = { reason, context -> reload(reason, context, false) },
         )
     }
 
     override fun onCreate() {
         destroying = false
+        protectionOwner = ProtectionStateReporter.claimOwner()
         Log.i(
             TAG,
             "Create version=" + Util.getSelfVersionName(this) + "/" + Util.getSelfVersionCode(this),
         )
         startForeground(NOTIFY_WAITING, foregroundNotifications.waiting())
 
-        nativeEngine = NativeVpnEngineController(Build.VERSION.SDK_INT, nativeCallbacks)
+        nativeEngine = NativeVpnEngineController()
         Log.i(TAG, "Created UniFFI native engine")
         val pcap = prefs.getBoolean("pcap", false)
         setPcap(pcap, this, nativeEngine)
@@ -1563,12 +1562,11 @@ class ServiceSinkhole : VpnService() {
         }
         listenConnectivityChanges()
 
-        WorkScheduler.scheduleHousekeeping(this)
     }
 
     private fun listenConnectivityChanges() {
         Log.i(TAG, "Starting listening to service state changes")
-        val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
+        val tm = getSystemService(TelephonyManager::class.java)
         if (tm != null) {
             telephonyMonitor.startDataConnectionListener(tm)
         }
@@ -1584,6 +1582,21 @@ class ServiceSinkhole : VpnService() {
     }
 
     private fun onPreferenceChanged(name: String?) {
+        if (!::commandHandler.isInitialized) return
+        when (name) {
+            "pcap", "pcap_record_size", "pcap_file_size" ->
+                commandHandler.post {
+                    if (!destroying) {
+                        setPcap(prefs.getBoolean("pcap", false), this, nativeEngine)
+                    }
+                }
+            "notify_access" ->
+                commandHandler.post {
+                    if (!destroying && vpn != null) {
+                        reload("setting changed", this@ServiceSinkhole, false)
+                    }
+                }
+        }
         if ("theme" == name) {
             Log.i(TAG, "Theme changed")
             Util.setTheme(this)
@@ -1598,14 +1611,13 @@ class ServiceSinkhole : VpnService() {
             }
             Log.d(TAG, "Start foreground state=$state")
         }
-        if (name == "watchdog" || name == "enabled") {
-            val watchdog = prefs.getString("watchdog", "0")?.toIntOrNull() ?: 0
-            val enabled = prefs.getBoolean("enabled", false)
-            WorkScheduler.scheduleWatchdog(this, watchdog, enabled)
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (destroying) {
+            Log.w(TAG, "Ignoring command while service is being destroyed")
+            return START_NOT_STICKY
+        }
         if (state == State.enforcing) {
             startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
         } else {
@@ -1634,13 +1646,6 @@ class ServiceSinkhole : VpnService() {
             Log.i(TAG, "Restart")
             actualIntent = Intent(this, ServiceSinkhole::class.java)
             actualIntent.putExtra(EXTRA_COMMAND, if (enabled) Command.start else Command.stop)
-        }
-
-        if (ACTION_HOUSE_HOLDING == actualIntent.action) {
-            actualIntent.putExtra(EXTRA_COMMAND, Command.householding)
-        }
-        if (ACTION_WATCHDOG == actualIntent.action) {
-            actualIntent.putExtra(EXTRA_COMMAND, Command.watchdog)
         }
 
         var cmd = getCommandExtra(actualIntent)
@@ -1685,7 +1690,7 @@ class ServiceSinkhole : VpnService() {
 
         reload("notification", this@ServiceSinkhole, false)
 
-        notifications.showNewApplication(uid, false)
+        notifications.showNewApplication(uid)
 
         val ruleset = Intent(ActivityMain.ACTION_RULES_CHANGED).setPackage(packageName)
         sendBroadcast(ruleset)
@@ -1694,76 +1699,102 @@ class ServiceSinkhole : VpnService() {
     override fun onRevoke() {
         Log.i(TAG, "Revoke")
 
+        // The system has revoked routing. Retire reporting immediately, but leave the fd open
+        // until the command thread has stopped and joined the native worker that borrowed it.
+        synchronized(terminalLock) { destroying = true }
+        nativeGeneration++
+        retireProtection()
         prefs.putBoolean("enabled", false)
 
         showDisabledNotification()
         Widgets.updateFirewall(this)
 
+        // Finish native and foreground teardown on the serialized command thread rather than
+        // joining the tunnel worker on the main thread.
+        if (::commandHandler.isInitialized) {
+            commandHandler.post {
+                try {
+                    if (::nativeEngine.isInitialized) stopNative()
+                } catch (stopError: Throwable) {
+                    Log.w(TAG, "Could not stop native engine after revoke", stopError)
+                } finally {
+                    tunnelOwner.release()
+                    unprepare()
+                }
+                stop(false)
+            }
+        }
+
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        destroying = true
-        synchronized(this) {
-            Log.i(TAG, "Destroy")
-            commandLooper.quit()
-            logLooper.quit()
-            statsLooper.quit()
+        Log.i(TAG, "Destroy")
+        synchronized(terminalLock) { destroying = true }
+        nativeGeneration++
+        retireProtection()
+        if (!commandHandler.post(::performDestroyCleanup)) {
+            executor.execute(::performDestroyCleanup)
+        }
+        super.onDestroy()
+    }
 
-            for (command in Command.values()) {
-                commandHandler.removeMessages(command.ordinal)
-            }
-            executor.shutdownNow()
-            releaseLock(this)
-
-            if (registeredInteractiveState) {
-                unregisterReceiver(interactiveStateReceiver)
-                registeredInteractiveState = false
-            }
-            val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
-
-            if (registeredUser) {
-                unregisterReceiver(userReceiver)
-                registeredUser = false
-            }
-            if (registeredIdleState) {
-                unregisterReceiver(idleStateReceiver)
-                registeredIdleState = false
-            }
-            if (registeredApState) {
-                unregisterReceiver(apStateReceiver)
-                registeredApState = false
-            }
-            if (registeredPackageChanged) {
-                unregisterReceiver(packageChangedReceiver)
-                registeredPackageChanged = false
-            }
-
-            networkMonitor.stop()
-
-            telephonyMonitor.stop(tm)
-
+    /** Runs teardown after queued commands so native and tunnel ownership stay on the command thread. */
+    private fun performDestroyCleanup() {
+        try {
             try {
-                if (vpn != null) {
-                    stopNative()
-                    stopVPN(vpn!!)
-                    vpn = null
-                    unprepare()
+                if (registeredInteractiveState) {
+                    unregisterReceiver(interactiveStateReceiver)
+                    registeredInteractiveState = false
                 }
+                val tm = getSystemService(TelephonyManager::class.java)
+
+                if (registeredUser) {
+                    unregisterReceiver(userReceiver)
+                    registeredUser = false
+                }
+                if (registeredIdleState) {
+                    unregisterReceiver(idleStateReceiver)
+                    registeredIdleState = false
+                }
+                if (registeredApState) {
+                    unregisterReceiver(apStateReceiver)
+                    registeredApState = false
+                }
+                if (registeredPackageChanged) {
+                    unregisterReceiver(packageChangedReceiver)
+                    registeredPackageChanged = false
+                }
+
+                networkMonitor.stop()
+                tm?.let(telephonyMonitor::stop)
             } catch (ex: Throwable) {
                 Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
             }
 
-            Log.i(TAG, "Destroy UniFFI native engine")
-            nativeEngine.close()
+            try {
+                if (::nativeEngine.isInitialized) stopNative()
+            } catch (ex: Throwable) {
+                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+            } finally {
+                try {
+                    if (::nativeEngine.isInitialized) nativeEngine.close()
+                } catch (ex: Throwable) {
+                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+                }
+                tunnelOwner.release()
+                unprepare()
+            }
 
             removePrefsListener?.invoke()
             removePrefsListener = null
+        } finally {
+            logLooper.quit()
+            statsLooper.quit()
+            executor.shutdownNow()
+            commandLooper.quit()
         }
-
-        super.onDestroy()
     }
-
     private fun showDisabledNotification() {
         notifications.showDisabled()
     }
@@ -1820,6 +1851,24 @@ class ServiceSinkhole : VpnService() {
             return this
         }
 
+        override fun excludeRoute(prefix: IpPrefix): TrackingVpnBuilder {
+            fingerprint.excludeRoute(prefix)
+            super.excludeRoute(prefix)
+            return this
+        }
+
+        override fun setMetered(isMetered: Boolean): TrackingVpnBuilder {
+            fingerprint.setMetered(isMetered)
+            super.setMetered(isMetered)
+            return this
+        }
+
+        override fun addSearchDomain(domain: String): TrackingVpnBuilder {
+            fingerprint.addSearchDomain(domain)
+            super.addSearchDomain(domain)
+            return this
+        }
+
         override fun addDnsServer(address: InetAddress): TrackingVpnBuilder {
             fingerprint.addDnsServer(address)
             super.addDnsServer(address)
@@ -1856,6 +1905,7 @@ class ServiceSinkhole : VpnService() {
 
         const val EXTRA_COMMAND = "Command"
         private const val EXTRA_REASON = "Reason"
+        private const val EXTRA_CALL_RESUME = "call_resume"
         const val EXTRA_NETWORK = "Network"
         const val EXTRA_UID = "UID"
         const val EXTRA_PACKAGE = "Package"
@@ -1873,10 +1923,8 @@ class ServiceSinkhole : VpnService() {
 
         @Volatile private var wlInstance: PowerManager.WakeLock? = null
 
-        const val ACTION_HOUSE_HOLDING = "com.bernaferrari.quietguard.HOUSE_HOLDING"
         private const val ACTION_SCREEN_OFF_DELAYED =
             "com.bernaferrari.quietguard.SCREEN_OFF_DELAYED"
-        const val ACTION_WATCHDOG = "com.bernaferrari.quietguard.WATCHDOG"
         const val ACTION_UPDATE_CHECK_RESULT = "com.bernaferrari.quietguard.UPDATE_CHECK_RESULT"
 
         private const val MIN_PCAP_RECORD_SIZE = 1
@@ -1957,6 +2005,12 @@ class ServiceSinkhole : VpnService() {
         fun start(reason: String, context: Context) = sendCommand(context, Command.start, reason)
 
         @JvmStatic
+        fun resumeAfterCall(context: Context) =
+            sendCommand(context, Command.start, "call state") {
+                putExtra(EXTRA_CALL_RESUME, true)
+            }
+
+        @JvmStatic
         fun reload(reason: String, context: Context, interactive: Boolean) {
             if (context.preferences().getBoolean(PreferenceKeys.ENABLED)) {
                 sendCommand(context, Command.reload, reason) {
@@ -2018,17 +2072,11 @@ class ServiceSinkhole : VpnService() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (failure: IllegalStateException) {
-                if (
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        failure is ForegroundServiceStartNotAllowedException
-                ) {
-                    try {
-                        context.startService(intent)
-                    } catch (fallbackFailure: IllegalStateException) {
-                        Log.w(TAG, "Could not start service for $command", fallbackFailure)
-                    }
-                } else {
-                    Log.w(TAG, "Could not start foreground service for $command", failure)
+                Log.w(TAG, "Could not start foreground service for $command", failure)
+                if (command == Command.start) {
+                    context.preferences().putBoolean(PreferenceKeys.ENABLED, false)
+                    SinkholeNotifications(context, context.preferences())
+                        .showError(failure.localizedMessage ?: failure.toString())
                 }
             } catch (failure: SecurityException) {
                 Log.w(TAG, "Could not start foreground service for $command", failure)
@@ -2050,7 +2098,5 @@ class ServiceSinkhole : VpnService() {
         stop,
         stats,
         set,
-        householding,
-        watchdog,
     }
 }

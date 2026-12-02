@@ -107,6 +107,30 @@ class PreferencesRepositoryTest {
     }
 
     @Test
+    fun networkSettingsSaveCommitsOneAtomicPreferenceUpdate() = runBlocking {
+        val repository = createRepository()
+        repository.putString("dns2", "old")
+        val changes =
+            async(start = CoroutineStart.UNDISPATCHED) {
+                repository.changes.take(1).toList()
+            }
+
+        repository.saveNetworkSettings(
+            strings = mapOf("dns" to " 1.1.1.1 ", "dns2" to ""),
+            flags = mapOf("filter" to true, "socks5_enabled" to true),
+        )
+
+        assertEquals(
+            listOf(setOf("dns", "dns2", "filter", "socks5_enabled")),
+            withTimeout(2_000) { changes.await() },
+        )
+        assertEquals("1.1.1.1", repository.getString("dns"))
+        assertEquals(null, repository.getString("dns2"))
+        assertTrue(repository.getBoolean("filter"))
+        assertTrue(repository.getBoolean("socks5_enabled"))
+    }
+
+    @Test
     fun keysWithPrefixReturnsMatchingNames() {
         runBlocking {
             val repository = createRepository()

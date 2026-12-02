@@ -15,6 +15,7 @@ import com.bernaferrari.quietguard.generated.resources.menu_refresh
 import com.bernaferrari.quietguard.generated.resources.menu_search
 import com.bernaferrari.quietguard.generated.resources.menu_traffic_allowed
 import com.bernaferrari.quietguard.generated.resources.menu_traffic_blocked
+import com.bernaferrari.quietguard.generated.resources.rules_paused
 import com.bernaferrari.quietguard.generated.resources.title_mobile
 import com.bernaferrari.quietguard.generated.resources.title_wifi
 import com.bernaferrari.quietguard.generated.resources.ui_apps_search_empty
@@ -123,6 +124,7 @@ import com.bernaferrari.quietguard.ui.components.ConnectedToggleButtonRow
 import com.bernaferrari.quietguard.ui.components.GroupPosition
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bernaferrari.quietguard.domain.FirewallRule
+import com.bernaferrari.quietguard.domain.NetworkRuleState
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
 import com.bernaferrari.quietguard.ui.components.DiagonalWipeIcon
 import com.bernaferrari.quietguard.ui.components.IndexedFastScroller
@@ -143,7 +145,7 @@ import com.bernaferrari.quietguard.ui.theme.spatialSpec
 @Composable
 fun AppsScreen(
     viewModel: MainViewModel,
-    selectedRuleUid: Int? = null,
+    selectedRulePackageName: String? = null,
     onNavigateToDetail: (FirewallRule) -> Unit = {},
 ) {
     val spacing = MaterialTheme.spacing
@@ -183,8 +185,8 @@ fun AppsScreen(
     val filteredRules = remember(rules, filter, normalizedSearchQuery) {
         val base = when (filter) {
             AppsFilter.All -> rules
-            AppsFilter.Blocked -> rules.filter { it.wifi_blocked || it.other_blocked }
-            AppsFilter.Allowed -> rules.filter { !it.wifi_blocked && !it.other_blocked }
+            AppsFilter.Blocked -> rules.filter { it.networkRuleState == NetworkRuleState.Blocked }
+            AppsFilter.Allowed -> rules.filter { it.networkRuleState == NetworkRuleState.Allowed }
         }
         if (normalizedSearchQuery.isEmpty()) {
             base
@@ -459,18 +461,18 @@ fun AppsScreen(
                                         item(key = "${item.rule.packageName ?: "uid"}_${item.rule.uid}") {
                                             RuleCard(
                                                 rule = item.rule,
-                                                isSelected = selectedRuleUid == item.rule.uid,
+                                                isSelected = selectedRulePackageName == item.rule.packageName,
                                                 position = item.position,
                                                 searchQuery = normalizedSearchQuery,
                                                 onToggleWifi = {
-                                                    viewModel.updateRule(item.rule.uid) { current ->
+                                                    viewModel.updateRule(item.rule.packageName.orEmpty()) { current ->
                                                         current.copy(
                                                             wifi_blocked = !current.wifi_blocked,
                                                         )
                                                     }
                                                 },
                                                 onToggleMobile = {
-                                                    viewModel.updateRule(item.rule.uid) { current ->
+                                                    viewModel.updateRule(item.rule.packageName.orEmpty()) { current ->
                                                         current.copy(
                                                             other_blocked = !current.other_blocked,
                                                         )
@@ -497,7 +499,6 @@ fun AppsScreen(
                                             ?: item.rule.packageName.orEmpty()
                                     }
                                 },
-                                scrollItemOffset = 2,
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
                                     .padding(vertical = spacing.small),
@@ -680,23 +681,31 @@ private fun RuleCard(
 
             // One connected button group: two segments share a single pill silhouette (round outer
             // corners, small inner corners, a 2dp seam). A blocked network fills its whole segment.
-            Row(horizontalArrangement = Arrangement.spacedBy(NetworkSegmentGap)) {
-                NetworkToggleSegment(
-                    blocked = rule.wifi_blocked,
-                    leading = true,
-                    allowedIcon = MaterialSymbols.Filled.Wifi,
-                    blockedIcon = MaterialSymbols.Filled.WifiOff,
-                    contentDescription = wifiDescription,
-                    onToggle = onToggleWifi,
+            if (rule.networkRuleState == NetworkRuleState.Paused) {
+                Text(
+                    text = stringResource(Res.string.rules_paused),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                NetworkToggleSegment(
-                    blocked = rule.other_blocked,
-                    leading = false,
-                    allowedIcon = MaterialSymbols.Outlined.MobiledataArrows,
-                    blockedIcon = MaterialSymbols.Outlined.MobiledataOff,
-                    contentDescription = mobileDescription,
-                    onToggle = onToggleMobile,
-                )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(NetworkSegmentGap)) {
+                    NetworkToggleSegment(
+                        blocked = rule.wifi_blocked,
+                        leading = true,
+                        allowedIcon = MaterialSymbols.Filled.Wifi,
+                        blockedIcon = MaterialSymbols.Filled.WifiOff,
+                        contentDescription = wifiDescription,
+                        onToggle = onToggleWifi,
+                    )
+                    NetworkToggleSegment(
+                        blocked = rule.other_blocked,
+                        leading = false,
+                        allowedIcon = MaterialSymbols.Outlined.MobiledataArrows,
+                        blockedIcon = MaterialSymbols.Outlined.MobiledataOff,
+                        contentDescription = mobileDescription,
+                        onToggle = onToggleMobile,
+                    )
+                }
             }
         }
     }

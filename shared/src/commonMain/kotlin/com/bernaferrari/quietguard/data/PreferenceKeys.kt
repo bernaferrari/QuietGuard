@@ -7,6 +7,9 @@ object PreferenceKeys {
     val WHITELIST_WIFI = BooleanPreference("whitelist_wifi", false)
     val WHITELIST_OTHER = BooleanPreference("whitelist_other", false)
     val FILTER_UDP = BooleanPreference("filter_udp", true)
+    val LOCKDOWN_WIFI = BooleanPreference("lockdown_wifi", true)
+    val LOCKDOWN_OTHER = BooleanPreference("lockdown_other", true)
+    val USE_METERED = BooleanPreference("use_metered", true)
 
     const val ENABLED = "enabled"
     const val FILTER = "filter"
@@ -20,6 +23,7 @@ object PreferenceKeys {
 
     /** Opt-in GitHub Releases check. Off until the user enables it. */
     const val UPDATE_CHECK_DEFAULT = false
+    const val STATS_SAMPLES_DEFAULT = "90"
 
     private val PER_APP_RULE_PREFIXES =
         listOf(

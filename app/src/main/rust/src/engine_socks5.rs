@@ -48,7 +48,8 @@ pub(super) fn progress_socks5(session: &mut TcpSession, flow: Flow) -> io::Resul
     if let Some(complete) = consume_socks_response(session, flow)? {
         return Ok(complete);
     }
-    let mut response = [0_u8; 512];
+    let needed = response_bytes_needed(session)?;
+    let mut response = vec![0_u8; needed];
     let length = match session.socket.read(&mut response) {
         Ok(length) => length,
         Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
@@ -66,6 +67,45 @@ pub(super) fn progress_socks5(session: &mut TcpSession, flow: Flow) -> io::Resul
         .socks_response
         .extend_from_slice(&response[..length]);
     Ok(consume_socks_response(session, flow)?.unwrap_or(false))
+}
+
+fn response_bytes_needed(session: &TcpSession) -> io::Result<usize> {
+    let buffered = session.socks_response.len();
+    match session.state {
+        TcpState::SocksHello | TcpState::SocksAuthenticate => {
+            Ok(2usize.saturating_sub(buffered).max(1))
+        }
+        TcpState::SocksConnect => {
+            if buffered < 4 {
+                return Ok(4 - buffered);
+            }
+            let response = &session.socks_response;
+            if response[0] != 5 || response[2] != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid SOCKS5 CONNECT header",
+                ));
+            }
+            let total = match response[3] {
+                1 => 10,
+                4 => 22,
+                3 => {
+                    if buffered < 5 {
+                        return Ok(5 - buffered);
+                    }
+                    7 + usize::from(response[4])
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid SOCKS5 address type",
+                    ));
+                }
+            };
+            Ok(total.saturating_sub(buffered).max(1))
+        }
+        _ => Ok(1),
+    }
 }
 
 fn consume_socks_response(session: &mut TcpSession, flow: Flow) -> io::Result<Option<bool>> {
@@ -148,9 +188,12 @@ fn write_socks_authentication(session: &mut TcpSession) -> io::Result<bool> {
     Ok(false)
 }
 
-fn write_socks_connect(session: &mut TcpSession, flow: Flow) -> bool {
+fn write_socks_connect(session: &mut TcpSession, _flow: Flow) -> bool {
     let mut request = vec![5, 1, 0];
-    match flow.destination {
+    let Some(target) = session.socks5.as_ref().map(|socks| socks.target) else {
+        return false;
+    };
+    match target.ip() {
         IpAddr::V4(address) => {
             request.push(1);
             request.extend_from_slice(&address.octets());
@@ -160,7 +203,7 @@ fn write_socks_connect(session: &mut TcpSession, flow: Flow) -> bool {
             request.extend_from_slice(&address.octets());
         }
     }
-    request.extend_from_slice(&flow.destination_port.to_be_bytes());
+    request.extend_from_slice(&target.port().to_be_bytes());
     queue_socks_write(session, request);
     session.state = TcpState::SocksConnect;
     false

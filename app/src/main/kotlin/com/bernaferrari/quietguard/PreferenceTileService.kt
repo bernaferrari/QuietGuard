@@ -3,6 +3,7 @@ package com.bernaferrari.quietguard
 import android.service.quicksettings.TileService
 import android.util.Log
 import com.bernaferrari.quietguard.data.preferences
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,10 +27,15 @@ abstract class PreferenceTileService : TileService() {
         Log.i(logTag, "Start listening")
         watchJob =
             scope.launch {
-                applicationContext.preferences().changes.collect { changed ->
-                    if (changed.any { it in watchedKeys }) {
-                        updateTileState()
+                launch {
+                    applicationContext.preferences().changes.collect { changed ->
+                        if (changed.any { it in watchedKeys }) {
+                            updateTileState()
+                        }
                     }
+                }
+                launch {
+                    ProtectionStateReporter.state.collect { updateTileState() }
                 }
             }
         updateTileState()

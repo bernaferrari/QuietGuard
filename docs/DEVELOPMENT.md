@@ -19,7 +19,7 @@ rustup target add aarch64-linux-android
 | Tool | Version | Notes |
 | --- | --- | --- |
 | JDK | 17+ | Gradle toolchain is 17; CI uses Temurin 21 |
-| Android SDK | compileSdk 37.2, targetSdk 36, minSdk 26 | Set `ANDROID_HOME` or `sdk.dir` in `local.properties` |
+| Android SDK | compileSdk 37.2, targetSdk 36, minSdk 33 | Set `ANDROID_HOME` or `sdk.dir` in `local.properties` |
 | Android NDK | 30.0.16248370 | Pinned as `quietguard.ndkVersion` in `gradle.properties`; override with `-Pquietguard.ndkVersion=<version>` |
 | Rust | stable, with Cargo | One rustup target per ABI you build: `aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android` |
 

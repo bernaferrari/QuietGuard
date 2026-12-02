@@ -15,6 +15,7 @@ import com.bernaferrari.quietguard.generated.resources.action_clear_search
 import com.bernaferrari.quietguard.generated.resources.action_copy
 import com.bernaferrari.quietguard.generated.resources.action_enable
 import com.bernaferrari.quietguard.generated.resources.home_logs_hint
+import com.bernaferrari.quietguard.generated.resources.menu_clear
 import com.bernaferrari.quietguard.generated.resources.menu_protocol_other
 import com.bernaferrari.quietguard.generated.resources.menu_protocol_tcp
 import com.bernaferrari.quietguard.generated.resources.menu_protocol_udp
@@ -126,6 +127,7 @@ import com.bernaferrari.quietguard.ui.theme.spacing
 import com.bernaferrari.quietguard.ui.theme.statusColors
 import com.bernaferrari.quietguard.ui.util.StatePlaceholder
 import com.bernaferrari.quietguard.ui.util.LoadErrorPlaceholder
+import com.bernaferrari.quietguard.ui.util.ConfirmDestructiveDialog
 import com.bernaferrari.quietguard.ui.icons.Icon
 import com.bernaferrari.quietguard.ui.icons.MaterialIcon
 import kotlinx.coroutines.delay
@@ -172,6 +174,7 @@ fun LogsScreen(
     val isLoading = !logsUi.preferencesLoaded ||
         (loggingEnabled && !logsUi.logs.isReady && entries.isEmpty())
     var selectedLogEntry by remember { mutableStateOf<LogEntry?>(null) }
+    var confirmClearLogs by remember { mutableStateOf(false) }
 
     val appDisplayCache = remember { mutableMapOf<Int, AppDisplayInfo>() }
     fun appDisplay(uid: Int): AppDisplayInfo {
@@ -280,6 +283,14 @@ fun LogsScreen(
                                 icon = MaterialSymbols.Filled.Apps,
                                 contentDescription = stringResource(Res.string.ui_logs_group_by_app),
                             )
+                        }
+                        if (entries.isNotEmpty()) {
+                            IconButton(onClick = { confirmClearLogs = true }) {
+                                Icon(
+                                    icon = MaterialSymbols.Filled.DeleteSweep,
+                                    contentDescription = stringResource(Res.string.menu_clear),
+                                )
+                            }
                         }
                     }
                 },
@@ -468,6 +479,16 @@ fun LogsScreen(
                 }
             }
         }
+    }
+
+    if (confirmClearLogs) {
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.menu_clear),
+            confirmLabel = stringResource(Res.string.menu_clear),
+            icon = MaterialSymbols.Filled.DeleteSweep,
+            onConfirm = viewModel::clearLogs,
+            onDismiss = { confirmClearLogs = false },
+        )
     }
 
     selectedLogEntry?.let { entry ->

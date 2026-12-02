@@ -5,7 +5,6 @@ import androidx.lifecycle.viewModelScope
 import com.bernaferrari.quietguard.data.TrafficRepository
 import com.bernaferrari.quietguard.platform.DnsEntry
 import com.bernaferrari.quietguard.platform.currentTimeMillis
-import com.bernaferrari.quietguard.platform.exportDnsToFile
 import com.bernaferrari.quietguard.ui.util.UiAsyncState
 import com.bernaferrari.quietguard.ui.util.asUiAsyncState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -94,5 +93,4 @@ class DnsViewModel(
         viewModelScope.launch { trafficRepository.clearAllDns() }
     }
 
-    fun export(onComplete: (Boolean, String?) -> Unit) = exportDnsToFile(onComplete)
 }

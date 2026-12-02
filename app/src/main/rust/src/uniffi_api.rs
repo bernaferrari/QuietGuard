@@ -16,7 +16,6 @@ use crate::{
     platform,
     runtime::NativeContext,
     session::Usage,
-    uid,
 };
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -151,9 +150,9 @@ pub struct NativeEngine {
 #[uniffi::export]
 impl NativeEngine {
     #[uniffi::constructor]
-    pub fn new(sdk: i32) -> Result<Arc<Self>, NativeEngineError> {
+    pub fn new() -> Result<Arc<Self>, NativeEngineError> {
         platform::raise_fd_limit();
-        let context = NativeContext::new(sdk)
+        let context = NativeContext::new()
             .map_err(|error| NativeEngineError::Initialization(error.to_string()))?;
         Ok(Arc::new(Self {
             context,
@@ -171,25 +170,19 @@ impl NativeEngine {
         }
     }
 
-    pub fn run(
-        &self,
-        tun: i32,
-        forward_dns: bool,
-        rcode: i32,
-        callbacks: Arc<dyn NativeCallbacks>,
-    ) {
-        let mut callbacks = UniFfiCallbacks {
-            callbacks,
-            sdk: self.context.sdk,
-        };
-        if let Err(error) = platform::set_blocking(tun) {
-            platform::log(&format!("VPN tunnel blocking-mode setup failed: {error}"));
+    pub fn run(&self, tun: i32, rcode: i32, callbacks: Arc<dyn NativeCallbacks>) {
+        let mut callbacks = UniFfiCallbacks { callbacks };
+        if let Err(error) = platform::set_nonblocking(tun) {
+            let message = format!("VPN tunnel nonblocking-mode setup failed: {error}");
+            platform::log(&message);
+            callbacks.report_exit(&message);
+            return;
         }
         let mut engine = match self.context.engine.lock() {
             Ok(engine) => engine,
             Err(poisoned) => poisoned.into_inner(),
         };
-        engine.configure_dns(forward_dns, rcode);
+        engine.configure_dns(rcode);
         let mut applied_pcap = None;
         let mut applied_socks5 = None;
         let mut sync_configuration = |engine: &mut crate::engine::Engine| {
@@ -283,6 +276,7 @@ impl NativeEngine {
         if let Ok(mut stored) = self.pcap.lock() {
             *stored = configuration;
         }
+        self.context.wake.wake();
         Ok(())
     }
 
@@ -311,6 +305,7 @@ impl NativeEngine {
         if let Ok(mut configuration) = self.socks5.lock() {
             *configuration = configured;
         }
+        self.context.wake.wake();
         Ok(())
     }
 }
@@ -319,20 +314,15 @@ impl Drop for NativeEngine {
     fn drop(&mut self) {
         self.context.stopping.store(true, Ordering::Release);
         self.context.wake.wake();
-        uid::clear_cache();
     }
 }
 
 struct UniFfiCallbacks {
     callbacks: Arc<dyn NativeCallbacks>,
-    sdk: i32,
 }
 
 impl Callbacks for UniFfiCallbacks {
     fn uid_for(&mut self, flow: Flow) -> i32 {
-        if self.sdk <= 28 {
-            return uid::lookup(flow).unwrap_or(-1);
-        }
         self.callbacks.uid_for(native_flow(flow))
     }
 
@@ -340,11 +330,7 @@ impl Callbacks for UniFfiCallbacks {
         let redirect = self.callbacks.allow(native_packet(packet))?;
         let address = redirect.address.parse::<IpAddr>().ok()?;
         let port = u16::try_from(redirect.port).ok()?;
-        Some(Redirect {
-            address,
-            port,
-            redirected: redirect.redirected,
-        })
+        Some(Redirect { address, port })
     }
 
     fn domain_blocked(&mut self, name: &str) -> bool {
@@ -480,7 +466,6 @@ mod tests {
         let callbacks = Arc::new(RecordingCallbacks::default());
         let mut adapter = UniFfiCallbacks {
             callbacks: callbacks.clone(),
-            sdk: 35,
         };
         Callbacks::protect_socket(&mut adapter, 42).expect("socket protected");
         assert!(callbacks.protected.load(Ordering::Acquire));

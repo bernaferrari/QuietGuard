@@ -40,14 +40,19 @@ pub(crate) fn send_tcp(fd: RawFd, buffer: &[u8], more: bool) -> io::Result<usize
         let _ = more;
         0
     };
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let no_signal = libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let no_signal = 0;
     // SAFETY: `buffer` is a live readable slice and `fd` is a borrowed TCP
-    // descriptor. MSG_NOSIGNAL/MSG_MORE match the original C send flags.
+    // descriptor. MSG_NOSIGNAL/MSG_MORE match the original C send flags where
+    // those flags exist.
     let result = unsafe {
         libc::send(
             fd,
             buffer.as_ptr().cast(),
             buffer.len(),
-            libc::MSG_NOSIGNAL | more_flag,
+            no_signal | more_flag,
         )
     };
     if result < 0 {
@@ -57,15 +62,14 @@ pub(crate) fn send_tcp(fd: RawFd, buffer: &[u8], more: bool) -> io::Result<usize
     }
 }
 
-pub(crate) fn set_blocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: `fcntl` only reads the status flags of the borrowed descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: this changes only the borrowed descriptor's nonblocking bit,
-    // matching the original tunnel setup before its event loop begins.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+    // SAFETY: this changes only the borrowed descriptor's nonblocking bit.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -130,41 +134,63 @@ pub(crate) fn drain_fd(fd: RawFd) {
     loop {
         match read(fd, &mut bytes) {
             Ok(0) => break,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Ok(_) | Err(_) => {}
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
         }
     }
 }
 
-pub(crate) fn readable_or_woken(tun: RawFd, wake: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut descriptors = [
-        libc::pollfd {
-            fd: tun,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    // SAFETY: `descriptors` is initialized pollfd storage for two borrowed
-    // descriptors and lives for the complete poll call.
+pub(crate) fn readable_or_woken(
+    tun: RawFd,
+    wake: RawFd,
+    tun_events: libc::c_short,
+    interests: &[(RawFd, libc::c_short)],
+    timeout_ms: i32,
+) -> io::Result<bool> {
+    let mut descriptors = Vec::with_capacity(interests.len() + 2);
+    descriptors.push(libc::pollfd {
+        fd: tun,
+        events: tun_events,
+        revents: 0,
+    });
+    descriptors.push(libc::pollfd {
+        fd: wake,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    descriptors.extend(
+        interests
+            .iter()
+            .filter(|(fd, _)| *fd != tun)
+            .map(|(fd, events)| libc::pollfd {
+                fd: *fd,
+                events: *events,
+                revents: 0,
+            }),
+    );
     let descriptor_count = libc::nfds_t::try_from(descriptors.len())
         .map_err(|_| io::Error::other("too many poll descriptors"))?;
+    // SAFETY: `descriptors` is initialized pollfd storage for borrowed file
+    // descriptors and lives for the complete poll call.
     let result = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptor_count, timeout_ms) };
     if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(descriptors[0].revents & libc::POLLIN != 0)
+        return Err(io::Error::last_os_error());
     }
+    let terminal = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    if descriptors[0].revents & terminal != 0 || descriptors[1].revents & terminal != 0 {
+        return Err(io::Error::other("VPN tunnel or wake descriptor failed"));
+    }
+    if descriptors[1].revents & libc::POLLIN != 0 {
+        drain_fd(wake);
+    }
+    Ok(descriptors[0].revents & libc::POLLIN != 0)
 }
 
 /// Mirrors the original `is_readable` helper for bounded tunnel draining.
 ///
-/// The tunnel is deliberately left in blocking mode, so callers must check
-/// readiness immediately before each additional read.
+/// The tunnel is nonblocking during the event loop; this readiness check is
+/// retained only to bound how much ready work one poll iteration drains.
 pub(crate) fn readable(fd: RawFd) -> io::Result<bool> {
     polled(fd, libc::POLLIN, 0)
 }
@@ -180,7 +206,8 @@ fn polled(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> io::Result<bool>
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(result > 0 && descriptor.revents & events != 0)
+        let terminal = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+        Ok(result > 0 && descriptor.revents & (events | terminal) != 0)
     }
 }
 
@@ -249,11 +276,17 @@ pub(crate) fn tcp_send_buffer_available(fd: RawFd) -> u32 {
     if socket_result < 0 || send_buffer <= 0 {
         send_buffer = 163_840; // SEND_BUF_DEFAULT in the C implementation.
     }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     let mut unsent = 0_i32;
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let unsent = 0_i32;
     // SAFETY: Linux/Android's TIOCOUTQ writes one `int` to the supplied valid
     // pointer and does not retain it. Failure intentionally falls back to a
     // zero queue just as the C code does after logging the ioctl error.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     let _ = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &raw mut unsent) };
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = fd;
     u32::try_from(send_buffer.saturating_sub(unsent.max(0))).unwrap_or(0)
 }
 
@@ -354,14 +387,49 @@ pub(crate) fn log(message: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Write,
+        os::{fd::AsRawFd, unix::net::UnixStream},
+        time::Instant,
+    };
+
     use super::*;
 
     #[test]
-    fn self_pipe_wakes_and_drains_without_waiting_for_tunnel_io() {
+    fn self_pipe_wakes_and_drains_independently_of_tunnel_io() {
+        let (tun, _peer) = UnixStream::pair().expect("tunnel pair");
         let wake = WakePipe::new().expect("wake pipe");
         wake.wake();
-        assert!(!readable_or_woken(-1, wake.reader(), 0).expect("poll wake pipe"));
-        wake.drain();
-        assert!(!readable_or_woken(-1, wake.reader(), 0).expect("drained wake pipe"));
+        assert!(
+            !readable_or_woken(tun.as_raw_fd(), wake.reader(), libc::POLLIN, &[], 0)
+                .expect("poll wake pipe")
+        );
+        wake.wake();
+        // A second wake is drained inside the readiness call even when the
+        // tunnel descriptor is simultaneously present in the poll set.
+        assert!(
+            !readable_or_woken(tun.as_raw_fd(), wake.reader(), libc::POLLIN, &[], 0)
+                .expect("drained wake pipe")
+        );
+    }
+
+    #[test]
+    fn poll_wakes_for_a_ready_upstream_interest() {
+        let (tun, _tun_peer) = UnixStream::pair().expect("tunnel pair");
+        let (upstream, mut upstream_peer) = UnixStream::pair().expect("upstream pair");
+        upstream_peer.write_all(b"x").expect("upstream write");
+        let wake = WakePipe::new().expect("wake pipe");
+        let started = Instant::now();
+        assert!(
+            !readable_or_woken(
+                tun.as_raw_fd(),
+                wake.reader(),
+                libc::POLLIN,
+                &[(upstream.as_raw_fd(), libc::POLLIN)],
+                10_000,
+            )
+            .expect("poll upstream interest")
+        );
+        assert!(started.elapsed().as_secs() < 2);
     }
 }

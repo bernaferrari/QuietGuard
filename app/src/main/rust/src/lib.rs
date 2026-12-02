@@ -17,7 +17,6 @@ mod platform;
 mod runtime;
 mod session;
 mod tls;
-mod uid;
 mod uniffi_api;
 
 #[cfg(test)]

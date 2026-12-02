@@ -11,7 +11,6 @@ use std::{
 use crate::{engine::Engine, platform};
 
 pub(crate) struct NativeContext {
-    pub(crate) sdk: i32,
     pub(crate) stopping: AtomicBool,
     pub(crate) clear_requested: AtomicBool,
     pub(crate) statistics: [AtomicI32; 3],
@@ -20,9 +19,8 @@ pub(crate) struct NativeContext {
 }
 
 impl NativeContext {
-    pub(crate) fn new(sdk: i32) -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
-            sdk,
             stopping: AtomicBool::new(false),
             clear_requested: AtomicBool::new(false),
             statistics: std::array::from_fn(|_| AtomicI32::new(0)),

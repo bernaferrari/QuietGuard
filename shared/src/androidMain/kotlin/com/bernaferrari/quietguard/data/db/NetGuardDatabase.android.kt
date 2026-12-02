@@ -14,6 +14,5 @@ internal fun createNetGuardDatabase(context: Context): NetGuardDatabase {
     )
         .setDriver(BundledSQLiteDriver())
         .setQueryCoroutineContext(Dispatchers.IO)
-        .fallbackToDestructiveMigration(dropAllTables = true)
         .build()
 }

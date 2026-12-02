@@ -9,6 +9,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import kotlinx.coroutines.launch
+import com.bernaferrari.quietguard.ui.util.ConfirmDestructiveDialog
+import com.bernaferrari.quietguard.platform.rememberPcapExporter
+import com.bernaferrari.quietguard.platform.pcapCaptureExists
+import com.bernaferrari.quietguard.platform.deletePcapCapture
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
@@ -36,27 +47,14 @@ internal fun SettingsBackgroundSection(
     onCheckForUpdate: () -> Unit,
 ) {
     val spacing = MaterialTheme.spacing
+    val coroutineScope = rememberCoroutineScope()
+    var captureExists by remember { mutableStateOf(pcapCaptureExists()) }
+    var confirmPcapDelete by remember { mutableStateOf(false) }
+    val exportPcap = rememberPcapExporter { captureExists = pcapCaptureExists() }
         // Background Section
         if (section == SettingsSection.Background) {
             SettingsGroup(title = stringResource(Res.string.settings_group_maintenance)) {
-                item { first, last ->
-                    SettingTextRow(
-                        title = stringResource(Res.string.setting_watchdog, SettingValuePlaceholder),
-                        value = str("watchdog", "0"),
-                        keyboardType = KeyboardType.Number,
-                        isFirst = first,
-                        isLast = last,
-                        onValueChange = { value ->
-                            viewModel.putString("watchdog", value)
-                            val enabled = viewModel.getBoolean("enabled", false)
-                            NetGuardPlatform.workScheduler.scheduleWatchdog(
-                                value.toIntOrNull() ?: 0,
-                                enabled,
-                            )
-                        },
-                    )
-                }
-                if (PlatformContext.isAndroid()) {
+                if (NetGuardPlatform.firewall.updateCheckSupported) {
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_update),
@@ -68,7 +66,7 @@ internal fun SettingsBackgroundSection(
                 }
             }
 
-            if (PlatformContext.isAndroid()) {
+            if (NetGuardPlatform.firewall.updateCheckSupported) {
                 Column(verticalArrangement = Arrangement.spacedBy(spacing.small)) {
                     FilledTonalButton(
                         onClick = onCheckForUpdate,
@@ -153,7 +151,42 @@ internal fun SettingsBackgroundSection(
                         onValueChange = { viewModel.putString("pcap_file_size", it) },
                     )
                 }
+                if (!bool("pcap", false) && captureExists) {
+                    item { first, last ->
+                        Column(
+                            modifier = Modifier,
+                            verticalArrangement = Arrangement.spacedBy(spacing.small),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { exportPcap?.invoke() },
+                                enabled = exportPcap != null,
+                            ) {
+                                Icon(icon = MaterialSymbols.Filled.Download, contentDescription = null)
+                                Spacer(modifier = Modifier.width(spacing.small))
+                                Text(text = stringResource(Res.string.setting_pcap_export))
+                            }
+                            OutlinedButton(onClick = { confirmPcapDelete = true }) {
+                                Icon(icon = MaterialSymbols.Filled.Delete, contentDescription = null)
+                                Spacer(modifier = Modifier.width(spacing.small))
+                                Text(text = stringResource(Res.string.setting_pcap_delete))
+                            }
+                        }
+                    }
+                }
             }
+        if (confirmPcapDelete) {
+            ConfirmDestructiveDialog(
+                title = stringResource(Res.string.setting_pcap_delete),
+                confirmLabel = stringResource(Res.string.menu_delete),
+                icon = MaterialSymbols.Filled.Delete,
+                onConfirm = {
+                    coroutineScope.launch {
+                        if (deletePcapCapture()) captureExists = false
+                    }
+                },
+                onDismiss = { confirmPcapDelete = false },
+            )
+        }
         }
 
 }

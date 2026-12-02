@@ -23,4 +23,13 @@ data class FirewallRule(
     var enabled: Boolean = true,
     val installedPackage: Boolean = true,
     var related: List<String> = emptyList(),
-)
+) {
+    val networkRuleState: NetworkRuleState
+        get() = when {
+            !apply -> NetworkRuleState.Paused
+            wifi_blocked || other_blocked -> NetworkRuleState.Blocked
+            else -> NetworkRuleState.Allowed
+        }
+}
+
+enum class NetworkRuleState { Paused, Blocked, Allowed }

@@ -1,13 +1,90 @@
-//! TLS `ClientHello` SNI extraction with complete record-length validation.
+//! Bounded TLS `ClientHello` recognition and SNI extraction.
 
 const HANDSHAKE_RECORD: u8 = 22;
 const CLIENT_HELLO: u8 = 1;
 const SERVER_NAME_EXTENSION: u16 = 0;
-// The C buffer is TLS_SNI_LENGTH bytes and rejects lengths >= 255.
 const MAX_SERVER_NAME: usize = 254;
+pub(crate) const MAX_CLIENT_HELLO: usize = 64 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClientHelloParse {
+    NeedMore,
+    NotClientHello,
+    Complete { server_name: Option<String> },
+}
+
+pub(crate) fn parse_client_hello(data: &[u8]) -> ClientHelloParse {
+    let mut offset = 0_usize;
+    let mut handshake = Vec::new();
+    let mut expected_handshake_end = None;
+    loop {
+        if let Some(kind) = data.get(offset) {
+            if *kind != HANDSHAKE_RECORD {
+                return ClientHelloParse::NotClientHello;
+            }
+        }
+        if let Some(major) = data.get(offset + 1) {
+            if *major != 3 {
+                return ClientHelloParse::NotClientHello;
+            }
+        }
+        if data.len() < offset + 5 {
+            return ClientHelloParse::NeedMore;
+        }
+        let header = &data[offset..offset + 5];
+        if header[0] != HANDSHAKE_RECORD || header[1] != 3 {
+            return ClientHelloParse::NotClientHello;
+        }
+        let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        if record_len == 0 {
+            return ClientHelloParse::NotClientHello;
+        }
+        if data.len() < offset + 5 + record_len {
+            if handshake.is_empty() && data.len() > offset + 5 && data[offset + 5] != CLIENT_HELLO {
+                return ClientHelloParse::NotClientHello;
+            }
+            return ClientHelloParse::NeedMore;
+        }
+        let record = &data[offset + 5..offset + 5 + record_len];
+        if handshake.is_empty() {
+            if record[0] != CLIENT_HELLO {
+                return ClientHelloParse::NotClientHello;
+            }
+        }
+        handshake.extend_from_slice(record);
+        if handshake.len() > MAX_CLIENT_HELLO {
+            return ClientHelloParse::NotClientHello;
+        }
+        if handshake.len() >= 4 && expected_handshake_end.is_none() {
+            let length = (usize::from(handshake[1]) << 16)
+                | (usize::from(handshake[2]) << 8)
+                | usize::from(handshake[3]);
+            if length == 0 || 4 + length > MAX_CLIENT_HELLO {
+                return ClientHelloParse::NotClientHello;
+            }
+            expected_handshake_end = Some(4 + length);
+        }
+        offset += 5 + record_len;
+        if let Some(end) = expected_handshake_end {
+            if handshake.len() >= end {
+                handshake.truncate(end);
+                return ClientHelloParse::Complete {
+                    server_name: server_name_from_handshake(&handshake),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn server_name(data: &[u8]) -> Option<String> {
-    let (handshake, _) = client_hello_if_complete(data)?;
+    match parse_client_hello(data) {
+        ClientHelloParse::Complete { server_name } => server_name,
+        ClientHelloParse::NeedMore | ClientHelloParse::NotClientHello => None,
+    }
+}
+
+fn server_name_from_handshake(handshake: &[u8]) -> Option<String> {
     if handshake.first() != Some(&CLIENT_HELLO) {
         return None;
     }
@@ -15,11 +92,11 @@ pub(crate) fn server_name(data: &[u8]) -> Option<String> {
     let mut index = 4 + 2 + 32;
     let session_length = usize::from(*handshake.get(index)?);
     index = index.checked_add(1 + session_length)?;
-    let suites_length = usize::from(be_u16(&handshake, index)?);
+    let suites_length = usize::from(be_u16(handshake, index)?);
     index = index.checked_add(2 + suites_length)?;
     let compression_length = usize::from(*handshake.get(index)?);
     index = index.checked_add(1 + compression_length)?;
-    let extension_list_length = usize::from(be_u16(&handshake, index)?);
+    let extension_list_length = usize::from(be_u16(handshake, index)?);
     index = index.checked_add(2)?;
     let extension_list_end = index.checked_add(extension_list_length)?;
     if extension_list_length == 0 || extension_list_end != handshake.len() {
@@ -27,15 +104,15 @@ pub(crate) fn server_name(data: &[u8]) -> Option<String> {
     }
 
     while index < extension_list_end {
-        let extension_type = be_u16(&handshake, index)?;
-        let extension_length = usize::from(be_u16(&handshake, index + 2)?);
+        let extension_type = be_u16(handshake, index)?;
+        let extension_length = usize::from(be_u16(handshake, index + 2)?);
         index = index.checked_add(4)?;
         let extension_end = index.checked_add(extension_length)?;
         if extension_end > extension_list_end {
             return None;
         }
         if extension_type == SERVER_NAME_EXTENSION {
-            let list_length = usize::from(be_u16(&handshake, index)?);
+            let list_length = usize::from(be_u16(handshake, index)?);
             let mut name_index = index.checked_add(2)?;
             let list_end = name_index.checked_add(list_length)?;
             if list_end != extension_end {
@@ -44,7 +121,7 @@ pub(crate) fn server_name(data: &[u8]) -> Option<String> {
             while name_index < list_end {
                 let name_type = *handshake.get(name_index)?;
                 name_index += 1;
-                let name_length = usize::from(be_u16(&handshake, name_index)?);
+                let name_length = usize::from(be_u16(handshake, name_index)?);
                 name_index += 2;
                 let name_end = name_index.checked_add(name_length)?;
                 if name_end > list_end {
@@ -55,7 +132,9 @@ pub(crate) fn server_name(data: &[u8]) -> Option<String> {
                     if name_length == 0 || name_length > MAX_SERVER_NAME {
                         return None;
                     }
-                    return std::str::from_utf8(name).ok().map(str::to_owned);
+                    return std::str::from_utf8(name)
+                        .ok()
+                        .map(|name| name.to_ascii_lowercase());
                 }
                 name_index = name_end;
             }
@@ -64,40 +143,6 @@ pub(crate) fn server_name(data: &[u8]) -> Option<String> {
         index = extension_end;
     }
     None
-}
-
-pub(crate) fn record_length_if_complete(data: &[u8]) -> Option<usize> {
-    client_hello_if_complete(data).map(|(_, length)| length)
-}
-
-fn client_hello_if_complete(data: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut consumed_records = 0_usize;
-    let mut handshake = Vec::new();
-    loop {
-        let header = data.get(consumed_records..consumed_records.checked_add(5)?)?;
-        if header[0] != HANDSHAKE_RECORD || header[1] < 3 {
-            return None;
-        }
-        let next_record = consumed_records.checked_add(record_length(header)?)?;
-        let record = data.get(consumed_records + 5..next_record)?;
-        handshake.extend_from_slice(record);
-        consumed_records = next_record;
-        if handshake.len() < 4 {
-            continue;
-        }
-        let length = (usize::from(handshake[1]) << 16)
-            | (usize::from(handshake[2]) << 8)
-            | usize::from(handshake[3]);
-        let handshake_end = 4usize.checked_add(length)?;
-        if handshake.len() >= handshake_end {
-            handshake.truncate(handshake_end);
-            return Some((handshake, consumed_records));
-        }
-    }
-}
-
-fn record_length(data: &[u8]) -> Option<usize> {
-    Some(5 + usize::from(be_u16(data, 3)?))
 }
 
 fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -111,16 +156,14 @@ fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reads_a_complete_client_hello_server_name() {
-        let host = b"example.com";
+    fn client_hello(host: &[u8]) -> Vec<u8> {
         let extension_length = 2 + 1 + 2 + host.len();
         let extensions_length = 4 + extension_length;
         let handshake_length = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extensions_length;
         let record_length = 1 + 3 + handshake_length;
-        let mut hello = vec![22, 3, 3];
+        let mut hello = vec![HANDSHAKE_RECORD, 3, 3];
         hello.extend_from_slice(&(record_length as u16).to_be_bytes());
-        hello.push(1);
+        hello.push(CLIENT_HELLO);
         hello.extend_from_slice(&(handshake_length as u32).to_be_bytes()[1..]);
         hello.extend_from_slice(&[3, 3]);
         hello.extend_from_slice(&[0; 32]);
@@ -135,9 +178,38 @@ mod tests {
         hello.push(0);
         hello.extend_from_slice(&(host.len() as u16).to_be_bytes());
         hello.extend_from_slice(host);
-        assert_eq!(server_name(&hello).as_deref(), Some("example.com"));
-        hello[4] = 0;
-        assert_eq!(server_name(&hello), None);
+        hello
+    }
+
+    #[test]
+    fn parses_incomplete_invalid_and_complete_client_hellos() {
+        let hello = client_hello(b"ExAmPle.com");
+        assert_eq!(parse_client_hello(&[]), ClientHelloParse::NeedMore);
+        assert_eq!(parse_client_hello(&hello[..4]), ClientHelloParse::NeedMore);
+        assert_eq!(
+            parse_client_hello(&hello),
+            ClientHelloParse::Complete {
+                server_name: Some("example.com".into())
+            }
+        );
+        let mut wrong_type = hello.clone();
+        wrong_type[0] = 23;
+        assert_eq!(
+            parse_client_hello(&wrong_type),
+            ClientHelloParse::NotClientHello
+        );
+        let mut wrong_handshake = hello.clone();
+        wrong_handshake[5] = 2;
+        assert_eq!(
+            parse_client_hello(&wrong_handshake),
+            ClientHelloParse::NotClientHello
+        );
+        let mut wrong_version = hello.clone();
+        wrong_version[1] = 2;
+        assert_eq!(
+            parse_client_hello(&wrong_version),
+            ClientHelloParse::NotClientHello
+        );
     }
 
     #[test]
@@ -146,7 +218,7 @@ mod tests {
         let extension_length = 2 + 1 + 2 + host.len();
         let extensions_length = 4 + extension_length;
         let handshake_length = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extensions_length;
-        let mut handshake = vec![1];
+        let mut handshake = vec![CLIENT_HELLO];
         handshake.extend_from_slice(&(handshake_length as u32).to_be_bytes()[1..]);
         handshake.extend_from_slice(&[3, 3]);
         handshake.extend_from_slice(&[0; 32]);
@@ -169,7 +241,11 @@ mod tests {
             records.extend_from_slice(&(part.len() as u16).to_be_bytes());
             records.extend_from_slice(part);
         }
-        assert_eq!(server_name(&records).as_deref(), Some("split.example"));
-        assert_eq!(record_length_if_complete(&records), Some(records.len()));
+        assert_eq!(
+            parse_client_hello(&records),
+            ClientHelloParse::Complete {
+                server_name: Some("split.example".into())
+            }
+        );
     }
 }

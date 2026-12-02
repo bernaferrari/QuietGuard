@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.bernaferrari.quietguard.generated.resources.Res
+import com.bernaferrari.quietguard.platform.appVersionLabel
 import com.bernaferrari.quietguard.generated.resources.about_social_title
 import com.bernaferrari.quietguard.generated.resources.about_source_summary
 import com.bernaferrari.quietguard.generated.resources.about_source_title
@@ -133,7 +134,7 @@ internal fun AboutContent(onOpenUrl: (String) -> Unit) {
                         color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.14f),
                     ) {
                         Text(
-                            text = stringResource(Res.string.about_version),
+                            text = appVersionLabel(),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,

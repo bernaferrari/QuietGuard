@@ -26,6 +26,7 @@ pub(super) fn rewrite_dns_tcp_frames(
     buffer: &mut Vec<u8>,
     rcode: u8,
     flow: Flow,
+    uid: i32,
     callbacks: &mut impl Callbacks,
 ) -> Vec<u8> {
     let mut output = Vec::new();
@@ -38,13 +39,19 @@ pub(super) fn rewrite_dns_tcp_frames(
         let Some(message) = buffer.get(consumed + 2..frame_end) else {
             break;
         };
-        let rewritten = Engine::rewrite_dns_response(rcode, flow, message, callbacks)
-            .unwrap_or_else(|| message.to_vec());
-        let Ok(length) = u16::try_from(rewritten.len()) else {
-            break;
-        };
-        output.extend_from_slice(&length.to_be_bytes());
-        output.extend_from_slice(&rewritten);
+        match Engine::rewrite_dns_response(rcode, flow, message, uid, callbacks) {
+            Ok(rewritten) => {
+                let rewritten = rewritten.unwrap_or_else(|| message.to_vec());
+                let Ok(length) = u16::try_from(rewritten.len()) else {
+                    break;
+                };
+                output.extend_from_slice(&length.to_be_bytes());
+                output.extend_from_slice(&rewritten);
+            }
+            // Malformed DNS is consumed rather than forwarded as trusted
+            // stream data. Framing remains useful for later messages.
+            Err(()) => {}
+        }
         consumed = frame_end;
     }
     if consumed != 0 {
@@ -53,21 +60,20 @@ pub(super) fn rewrite_dns_tcp_frames(
     output
 }
 
-pub(super) fn write_packet(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
+pub(super) fn write_packet(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+    loop {
         match platform::write(fd, bytes) {
-            Ok(0) => {
+            Ok(written) if written == bytes.len() => return Ok(()),
+            Ok(_) => {
                 return Err(io::Error::new(
                     ErrorKind::WriteZero,
-                    "VPN tunnel short write",
+                    "VPN tunnel split packet write",
                 ));
             }
-            Ok(written) => bytes = &bytes[written..],
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(())
 }
 
 pub(super) fn sequence_order(first: u32, second: u32) -> SequenceOrdering {
@@ -88,7 +94,7 @@ pub(super) fn syn_ack(flow: Flow, session: &mut TcpSession) -> Vec<u8> {
         flow,
         session.local_sequence,
         session.remote_sequence,
-        session.advertised_receive_window(),
+        u16::try_from(session.receive_window).unwrap_or(u16::MAX),
         TcpFlags {
             syn: true,
             ack: true,

@@ -4,13 +4,14 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import com.bernaferrari.quietguard.data.preferences
-import java.util.Date
+import com.bernaferrari.quietguard.data.PreferenceKeys
 
 class WidgetAdmin : ReceiverAutostart() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -18,13 +19,6 @@ class WidgetAdmin : ReceiverAutostart() {
 
         Log.i(TAG, "Received $intent")
         Util.logExtras(intent)
-
-        val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val i = Intent(INTENT_ON).setPackage(context.packageName)
-        val pi = PendingIntentCompat.getBroadcast(context, 0, i, PendingIntent.FLAG_UPDATE_CURRENT)
-        if (INTENT_ON == intent?.action || INTENT_OFF == intent?.action) {
-            am.cancel(pi)
-        }
 
         val vs =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -39,25 +33,13 @@ class WidgetAdmin : ReceiverAutostart() {
 
         try {
             when (intent?.action) {
-                INTENT_ON,
-                INTENT_OFF -> {
-                    val enabled = INTENT_ON == intent.action
-                    context.preferences().putBoolean("enabled", enabled)
-                    if (enabled) {
-                        ServiceSinkhole.start("widget", context)
-                    } else {
-                        ServiceSinkhole.stop("widget", context, false)
-                    }
+                INTENT_ON -> {
+                    cancelAutoEnable(context)
+                    ServiceSinkhole.start("widget", context)
                     Widgets.updateFirewall(context)
-
-                    val auto =
-                        context.preferences().getString("auto_enable", "0")?.toIntOrNull() ?: 0
-                    if (!enabled && auto > 0) {
-                        Log.i(TAG, "Scheduling enabled after minutes=$auto")
-                        val trigger = Date().time + auto * 60 * 1000L
-                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
-                    }
                 }
+
+                INTENT_OFF -> disableWithAutoEnable(context, "widget")
 
                 INTENT_LOCKDOWN_ON,
                 INTENT_LOCKDOWN_OFF -> {
@@ -74,6 +56,34 @@ class WidgetAdmin : ReceiverAutostart() {
 
     companion object {
         private const val TAG = "NetGuard.Widget"
+
+        private fun enableAlarm(context: Context): PendingIntent {
+            val intent = Intent(INTENT_ON).setPackage(context.packageName)
+            return PendingIntentCompat.getBroadcast(context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT)
+        }
+
+        fun cancelAutoEnable(context: Context) {
+            val alarms = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            alarms.cancel(enableAlarm(context))
+        }
+
+        fun disableWithAutoEnable(context: Context, reason: String) {
+            val prefs = context.preferences()
+            val alarms = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val alarm = enableAlarm(context)
+            alarms.cancel(alarm)
+            prefs.putBoolean(PreferenceKeys.ENABLED, false)
+            ServiceSinkhole.stop(reason, context, false)
+            val minutes = prefs.getString(PreferenceKeys.AUTO_ENABLE, "0")?.toIntOrNull() ?: 0
+            if (minutes > 0) {
+                alarms.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + minutes * 60_000L,
+                    alarm,
+                )
+            }
+            Widgets.updateFirewall(context)
+        }
 
         const val INTENT_ON = "com.bernaferrari.quietguard.ON"
         const val INTENT_OFF = "com.bernaferrari.quietguard.OFF"

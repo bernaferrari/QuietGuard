@@ -52,7 +52,6 @@ fun <T> IndexedFastScroller(
     minItemCount: Int = 24,
     onInteractionStart: () -> Unit = {},
     onInteractionEnd: () -> Unit = {},
-    scrollItemOffset: Int = 0,
 ) {
     if (items.size < minItemCount) return
 
@@ -60,7 +59,7 @@ fun <T> IndexedFastScroller(
     val hapticFeedback = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val labelToIndexMap =
-        remember(items, items.hashCode()) {
+        remember(items) {
             val map = mutableMapOf<String, Int>()
             items.forEachIndexed { index, item ->
                 val label = normalizeIndexLabel(getIndexKey(item))
@@ -99,15 +98,15 @@ fun <T> IndexedFastScroller(
     fun scrollToLabel(label: String) {
         val targetIndex = labelToIndexMap[label] ?: return
         coroutineScope.launch {
-            listState.scrollToItem((targetIndex - scrollItemOffset).coerceAtLeast(0))
+            listState.scrollToItem(targetIndex)
         }
     }
 
     fun selectFromPosition(y: Float) {
         if (trackSize.height <= 0 || labels.isEmpty()) return
         val trackHeight = trackSize.height.toFloat()
-        val clampedY = y.coerceIn(trackInsetPx, trackHeight - trackInsetPx)
         val usableHeight = (trackHeight - (trackInsetPx * 2f)).coerceAtLeast(1f)
+        val clampedY = y.coerceIn(trackInsetPx, trackInsetPx + usableHeight)
         val progress = ((clampedY - trackInsetPx) / usableHeight).coerceIn(0f, 1f)
         val index = (progress * (labels.size - 1)).roundToInt().coerceIn(0, labels.size - 1)
         val selected = labels[index]
@@ -139,7 +138,7 @@ fun <T> IndexedFastScroller(
                     .fillMaxHeight()
                     .padding(vertical = trackInset)
                     .onGloballyPositioned { trackSize = it.size }
-                    .pointerInput(labels, items.hashCode()) {
+                    .pointerInput(labels) {
                         awaitPointerEventScope {
                             while (true) {
                                 val down = awaitFirstDown()
@@ -152,15 +151,17 @@ fun <T> IndexedFastScroller(
                                         pointerChange.consume()
                                     }
 
-                                if (change != null) {
-                                    drag(change.id) { dragChange ->
-                                        selectFromPosition(dragChange.position.y)
+                                try {
+                                    if (change != null) {
+                                        drag(change.id) { dragChange ->
+                                            selectFromPosition(dragChange.position.y)
+                                        }
                                     }
+                                } finally {
+                                    interacting = false
+                                    previousLabel = ""
+                                    onInteractionEnd()
                                 }
-
-                                interacting = false
-                                previousLabel = ""
-                                onInteractionEnd()
                             }
                         }
                     },

@@ -21,8 +21,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -253,7 +251,7 @@ private fun ForwardingResults(
             ) {
                 itemsIndexed(
                     entries,
-                    key = { _, it -> "${it.protocol}_${it.dport}_${it.raddr}_${it.rport}" },
+                    key = { _, it -> it.id },
                 ) { index, entry ->
                     ForwardingEntryCard(
                         entry = entry,
@@ -408,9 +406,18 @@ private fun ForwardingAddDialog(
 
     val dportValue = dport.toIntOrNull()?.takeIf { it in 1..65535 }
     val rportValue = rport.toIntOrNull()?.takeIf { it in 1..65535 }
-    val selectedRule = rules.firstOrNull { it.uid == selectedRuleUid }
+    val candidateRules = rules.distinctBy { it.packageName ?: it.uid.toString() }
+    val selectedRule = candidateRules.firstOrNull { it.uid == selectedRuleUid }
+    val protocol =
+        protocolValues.getOrNull(protocolIndex)?.toIntOrNull()?.takeIf { it == 6 || it == 17 }
+    val validAddress = isLiteralAddress(raddr.trim())
     val canAdd =
-        dportValue != null && rportValue != null && raddr.isNotBlank() && selectedRule != null
+        protocol != null &&
+            dportValue != null &&
+            rportValue != null &&
+            validAddress &&
+            selectedRule != null &&
+            selectedRule.uid >= 0
 
     val fieldShape = RoundedCornerShape(12.dp)
     val fieldColors = TextFieldDefaults.colors(
@@ -464,8 +471,6 @@ private fun ForwardingAddDialog(
                     singleLine = true,
                 )
 
-                // Destination app picker backed by a plain DropdownMenu, which anchors
-                // reliably inside dialogs (ExposedDropdownMenuBox does not).
                 Box {
                     Surface(
                         onClick = {
@@ -523,35 +528,6 @@ private fun ForwardingAddDialog(
                             )
                         }
                     }
-                    DropdownMenu(
-                        expanded = ruleMenuExpanded,
-                        onDismissRequest = { ruleMenuExpanded = false },
-                    ) {
-                        rules.forEach { rule ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = rule.name
-                                            ?: rule.packageName
-                                            ?: rule.uid.toString(),
-                                    )
-                                },
-                                leadingIcon = {
-                                    AppIcon(
-                                        packageName = rule.packageName,
-                                        displayName = rule.name,
-                                        size = 32.dp,
-                                        cornerRadius = 10.dp,
-                                        fallbackIcon = MaterialSymbols.Filled.Apps,
-                                    )
-                                },
-                                onClick = {
-                                    selectedRuleUid = rule.uid
-                                    ruleMenuExpanded = false
-                                },
-                            )
-                        }
-                    }
                 }
             }
         },
@@ -559,10 +535,7 @@ private fun ForwardingAddDialog(
             TextButton(
                 enabled = canAdd,
                 onClick = {
-                    val protocol =
-                        protocolValues.getOrNull(protocolIndex)?.toIntOrNull()
-                            ?: return@TextButton
-                    onAdd(protocol, dportValue!!, raddr.trim(), rportValue!!, selectedRule!!.uid)
+                    onAdd(protocol!!, dportValue!!, raddr.trim(), rportValue!!, selectedRule!!.uid)
                 },
             ) {
                 Text(text = stringResource(Res.string.menu_add))
@@ -574,4 +547,52 @@ private fun ForwardingAddDialog(
             }
         },
     )
+
+    if (ruleMenuExpanded) {
+        AlertDialog(
+            onDismissRequest = { ruleMenuExpanded = false },
+            title = { Text(text = stringResource(Res.string.title_ruid)) },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    itemsIndexed(
+                        items = candidateRules,
+                        key = { _, rule -> rule.packageName ?: "uid_${rule.uid}" },
+                    ) { _, rule ->
+                        Surface(
+                            onClick = {
+                                selectedRuleUid = rule.uid
+                                ruleMenuExpanded = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(spacing.small),
+                            ) {
+                                AppIcon(
+                                    packageName = rule.packageName,
+                                    displayName = rule.name,
+                                    size = 32.dp,
+                                    cornerRadius = 10.dp,
+                                    fallbackIcon = MaterialSymbols.Filled.Apps,
+                                )
+                                Text(
+                                    text = rule.name ?: rule.packageName ?: rule.uid.toString(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { ruleMenuExpanded = false }) {
+                    Text(text = stringResource(Res.string.menu_cancel))
+                }
+            },
+        )
+    }
 }

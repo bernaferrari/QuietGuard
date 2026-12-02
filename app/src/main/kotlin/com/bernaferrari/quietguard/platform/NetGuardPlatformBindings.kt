@@ -3,11 +3,11 @@ package com.bernaferrari.quietguard.platform
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import com.bernaferrari.quietguard.BuildConfig
 import com.bernaferrari.quietguard.ServiceExternal
 import com.bernaferrari.quietguard.ServiceSinkhole
 import com.bernaferrari.quietguard.Util
 import com.bernaferrari.quietguard.Widgets
-import com.bernaferrari.quietguard.WorkScheduler
 import org.koin.core.context.GlobalContext
 
 fun installNetGuardPlatformBindings() {
@@ -15,6 +15,7 @@ fun installNetGuardPlatformBindings() {
 
     NetGuardPlatform.firewall =
         object : FirewallBridge {
+            override val updateCheckSupported: Boolean = !BuildConfig.PLAY_STORE_RELEASE
             override fun reload(reason: String, userInteraction: Boolean) {
                 ServiceSinkhole.reload(reason, context, userInteraction)
             }
@@ -46,22 +47,17 @@ fun installNetGuardPlatformBindings() {
 
     NetGuardPlatform.hosts =
         object : HostsBridge {
+            override val hostsDownloadSupported: Boolean = !BuildConfig.PLAY_STORE_RELEASE
             override val downloadHostsAction: String = ServiceExternal.ACTION_DOWNLOAD_HOSTS_FILE
 
             override fun startHostsDownload() {
+                if (!hostsDownloadSupported) return
                 ContextCompat.startForegroundService(
                     context,
                     Intent(context, ServiceExternal::class.java).apply {
                         action = downloadHostsAction
                     },
                 )
-            }
-        }
-
-    NetGuardPlatform.workScheduler =
-        object : WorkSchedulerBridge {
-            override fun scheduleWatchdog(intervalMinutes: Int, enabled: Boolean) {
-                WorkScheduler.scheduleWatchdog(context, intervalMinutes, enabled)
             }
         }
 

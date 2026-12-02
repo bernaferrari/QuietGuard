@@ -2,6 +2,7 @@ package com.bernaferrari.quietguard.service
 
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 
 /**
  * Parses hosts-style domain lists without leaking file or line-handling details into the VPN
@@ -23,7 +24,7 @@ internal object DomainListLoader {
                         if (fields.size < 2) {
                             onInvalidLine(rawLine.trim())
                         } else {
-                            addAll(fields.drop(1))
+                            addAll(fields.drop(1).map { it.trimEnd('.').lowercase(Locale.ROOT) })
                         }
                     }
                 }

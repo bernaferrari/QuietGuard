@@ -9,6 +9,9 @@ import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.domain.RulesRepository
 import com.bernaferrari.quietguard.platform.FirewallBridge
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.PlatformRuntime
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import com.bernaferrari.quietguard.platform.WidgetBridge
 import java.util.Calendar
 import org.koin.android.ext.android.getKoin
@@ -33,6 +36,8 @@ class StoreCaptureApplication : ApplicationEx() {
             allowOverride = true,
         )
         installFixtureBridges()
+        PlatformRuntime.demoModeOverride = true
+        ProtectionStateReporter.publishSimulated(ProtectionState.Active)
 
         preferences.putBoolean("enabled", true)
         preferences.putBoolean("log", true)
@@ -50,6 +55,7 @@ class StoreCaptureApplication : ApplicationEx() {
     private fun installFixtureBridges() {
         NetGuardPlatform.firewall =
             object : FirewallBridge {
+                override val updateCheckSupported: Boolean = false
                 override fun reload(reason: String, userInteraction: Boolean) {}
 
                 override fun reloadStats(reason: String) {}

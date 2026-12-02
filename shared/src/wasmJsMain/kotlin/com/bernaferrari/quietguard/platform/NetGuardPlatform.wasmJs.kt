@@ -10,6 +10,9 @@ actual object PlatformContext {
 }
 
 actual fun onDemoFirewallToggled(enabled: Boolean) {
+    ProtectionStateReporter.publishSimulated(
+        if (enabled) ProtectionState.Active else ProtectionState.Off
+    )
     NetGuardPlatform.firewall.reload(
         if (enabled) "demo start" else "demo stop",
         userInteraction = enabled,

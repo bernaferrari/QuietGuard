@@ -1,6 +1,7 @@
 package com.bernaferrari.quietguard.platform
 
 interface FirewallBridge {
+    val updateCheckSupported: Boolean
     fun reload(reason: String, userInteraction: Boolean = false)
 
     fun reloadStats(reason: String)
@@ -23,13 +24,10 @@ interface WidgetBridge {
 }
 
 interface HostsBridge {
+    val hostsDownloadSupported: Boolean
     val downloadHostsAction: String
 
     fun startHostsDownload()
-}
-
-interface WorkSchedulerBridge {
-    fun scheduleWatchdog(intervalMinutes: Int, enabled: Boolean)
 }
 
 interface UiHelperBridge {
@@ -56,7 +54,6 @@ object NetGuardPlatform {
     lateinit var firewall: FirewallBridge
     lateinit var widgets: WidgetBridge
     lateinit var hosts: HostsBridge
-    lateinit var workScheduler: WorkSchedulerBridge
     lateinit var uiHelpers: UiHelperBridge
     lateinit var ruleHelpers: RuleHelperBridge
 }

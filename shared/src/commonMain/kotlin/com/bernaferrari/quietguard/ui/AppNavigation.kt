@@ -14,12 +14,19 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.material3.adaptive.layout.calculatePaneScaffoldDirective
@@ -34,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -44,6 +52,7 @@ import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
+import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.ui.main.AppsScreen
 import com.bernaferrari.quietguard.ui.main.HomeScreen
 import com.bernaferrari.quietguard.ui.main.MainViewModel
@@ -65,6 +74,9 @@ import com.bernaferrari.quietguard.generated.resources.menu_home
 import com.bernaferrari.quietguard.generated.resources.menu_log
 import com.bernaferrari.quietguard.generated.resources.menu_settings
 import com.bernaferrari.quietguard.generated.resources.ui_loading
+import com.bernaferrari.quietguard.generated.resources.ui_select_shared_uid_app
+import com.bernaferrari.quietguard.generated.resources.ui_shared_uid_app_message
+import com.bernaferrari.quietguard.generated.resources.menu_cancel
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.viewmodel.koinViewModel
@@ -100,10 +112,12 @@ fun AppNavigation(
     startRoute: String,
     pendingRoute: String? = null,
     onRouteNavigated: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     // Root tabs are removed from the Navigation 3 back stack when switching tabs.
     // Keep logs at the app-navigation scope so a revisit can reuse its last real state.
     val logsViewModel: LogsViewModel = koinViewModel()
+    val rootStates = rememberSaveableStateHolder()
     val startStack = remember(startRoute) {
         canonicalStackFor(NavRoutes.fromRoute(startRoute))
     }
@@ -185,6 +199,8 @@ fun AppNavigation(
         backStack.addAll(keys.toList())
     }
 
+    var retainedTabStacks by remember { mutableStateOf(mapOf<AppNavKey, List<AppNavKey>>()) }
+
     fun selectedTabFor(current: NavKey?): AppNavKey? {
         val appKey = current as? AppNavKey ?: return null
         return when (appKey) {
@@ -194,13 +210,27 @@ fun AppNavigation(
         }
     }
 
-    fun selectRoot(destination: AppNavKey) {
+    fun selectRoot(destination: AppNavKey, restoreDetails: Boolean = true) {
         val current = backStack.lastOrNull() as? AppNavKey
         val currentTab = selectedTabFor(current)
         val nextTab = selectedTabFor(destination)
-        if (current == destination && currentTab == nextTab) return
+        if (currentTab != null && currentTab != nextTab) {
+            val currentStack = backStack.filterIsInstance<AppNavKey>()
+            retainedTabStacks =
+                if (currentStack.size > canonicalStackFor(currentTab).size) {
+                    retainedTabStacks + (currentTab to currentStack)
+                } else {
+                    retainedTabStacks - currentTab
+                }
+        }
         tabTransition = currentTab != nextTab
-        setStack(*canonicalStackFor(destination).toTypedArray())
+        val target =
+            if (restoreDetails && currentTab != nextTab) {
+                retainedTabStacks[destination] ?: canonicalStackFor(destination)
+            } else {
+                canonicalStackFor(destination)
+            }
+        setStack(*target.toTypedArray())
     }
 
     fun push(destination: AppNavKey) {
@@ -210,20 +240,20 @@ fun AppNavigation(
         }
     }
 
-    fun openFirewallDetail(uid: Int) {
+    fun openFirewallDetail(packageName: String) {
         tabTransition = false
         val currentDetail = backStack.lastOrNull() as? AppRuleDetail
-        if (currentDetail?.uid == uid) {
+        if (currentDetail?.packageName == packageName) {
             return
         }
         if (currentDetail != null) {
-            backStack[backStack.lastIndex] = AppRuleDetail(uid)
+            backStack[backStack.lastIndex] = AppRuleDetail(packageName)
             return
         }
         if (backStack.lastOrNull() !is Apps) {
             setStack(Home, Apps)
         }
-        backStack.add(AppRuleDetail(uid))
+        backStack.add(AppRuleDetail(packageName))
     }
 
     @Composable
@@ -244,7 +274,7 @@ fun AppNavigation(
 
     LaunchedEffect(pendingRoute) {
         if (!pendingRoute.isNullOrBlank()) {
-            selectRoot(NavRoutes.fromRoute(pendingRoute))
+            selectRoot(NavRoutes.fromRoute(pendingRoute), restoreDetails = false)
             onRouteNavigated()
         }
     }
@@ -273,16 +303,30 @@ fun AppNavigation(
     ) {
         val activeDetail = backStack.lastOrNull()
         val rulesUiState by viewModel.rulesUiState.collectAsStateWithLifecycle()
+        var sharedUidRules by remember { mutableStateOf<List<FirewallRule>?>(null) }
+        var pendingLogUid by remember { mutableStateOf<Int?>(null) }
+
+        LaunchedEffect(pendingLogUid, rulesUiState.data) {
+            val uid = pendingLogUid
+            if (uid != null && rulesUiState.hasReceived) {
+                val matches = rulesUiState.data.filter { it.uid == uid }
+                when {
+                    matches.size == 1 -> matches[0].packageName?.let(::openFirewallDetail)
+                    matches.size > 1 -> sharedUidRules = matches
+                }
+                pendingLogUid = null
+            }
+        }
 
         if (activeDetail is AppRuleDetail) {
-            LaunchedEffect(activeDetail.uid) {
+            LaunchedEffect(activeDetail.packageName) {
                 viewModel.ensureRulesLoaded()
             }
-            LaunchedEffect(activeDetail.uid, rulesUiState.hasReceived, rulesUiState.data) {
+            LaunchedEffect(activeDetail.packageName, rulesUiState.hasReceived, rulesUiState.data) {
                 if (
                     rulesUiState.hasReceived &&
                     !rulesUiState.hasFailed &&
-                    rulesUiState.data.none { it.uid == activeDetail.uid }
+                    rulesUiState.data.none { it.packageName == activeDetail.packageName }
                 ) {
                     popBackStack()
                 }
@@ -304,10 +348,12 @@ fun AppNavigation(
                 entryProvider =
                     entryProvider {
                         entry<Home> {
-                            HomeScreen(
-                                viewModel = viewModel,
-                                onToggleEnabled = onToggleEnabled,
-                            )
+                            rootStates.SaveableStateProvider("home") {
+                                HomeScreen(
+                                    viewModel = viewModel,
+                                    onToggleEnabled = onToggleEnabled,
+                                )
+                            }
                         }
                         entry<Apps>(
                             metadata =
@@ -321,27 +367,29 @@ fun AppNavigation(
                                     },
                                 ),
                         ) {
-                            AppsScreen(
-                                viewModel = viewModel,
-                                selectedRuleUid =
-                                    (backStack.lastOrNull() as? AppRuleDetail)
-                                        ?.uid,
-                                onNavigateToDetail = { rule ->
-                                    openFirewallDetail(rule.uid)
-                                },
-                            )
+                            rootStates.SaveableStateProvider("apps") {
+                                AppsScreen(
+                                    viewModel = viewModel,
+                                    selectedRulePackageName =
+                                        (backStack.lastOrNull() as? AppRuleDetail)
+                                            ?.packageName,
+                                    onNavigateToDetail = { rule ->
+                                        openFirewallDetail(rule.packageName.orEmpty())
+                                    },
+                                )
+                            }
                         }
                         entry<AppRuleDetail>(
                             metadata = appDetailMetadata,
                         ) { key ->
-                            val targetRule = rulesUiState.data.firstOrNull { it.uid == key.uid }
+                            val targetRule = rulesUiState.data.firstOrNull { it.packageName == key.packageName }
                             when {
                                 targetRule != null -> {
                                     AppRuleDetailScreen(
                                         rule = targetRule,
                                         showBackButton = singlePaneLayout,
                                         onUpdateRule = { transform ->
-                                            viewModel.updateRule(key.uid, transform)
+                                            viewModel.updateRule(key.packageName, transform)
                                         },
                                         onBack = { popBackStack() },
                                     )
@@ -365,21 +413,34 @@ fun AppNavigation(
                             }
                         }
                         entry<Logs> {
-                            CenteredScreen {
-                                LogsScreen(
-                                    viewModel = logsViewModel,
-                                    onOpenAppRules = ::openFirewallDetail,
-                                )
+                            rootStates.SaveableStateProvider("logs") {
+                                CenteredScreen {
+                                    LogsScreen(
+                                        viewModel = logsViewModel,
+                                        onOpenAppRules = { uid ->
+                                            viewModel.ensureRulesLoaded()
+                                            val matches = rulesUiState.data.filter { it.uid == uid }
+                                            when {
+                                                matches.size == 1 ->
+                                                    matches[0].packageName?.let(::openFirewallDetail)
+                                                matches.size > 1 -> sharedUidRules = matches
+                                                else -> pendingLogUid = uid
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                         entry<Settings> {
-                            CenteredScreen {
-                                SettingsScreen(
-                                    section = null,
-                                    onOpenSection = { push(SettingsDetail(it)) },
-                                    onOpenDns = { push(Dns) },
-                                    onOpenForwarding = { push(Forwarding) },
-                                )
+                            rootStates.SaveableStateProvider("settings") {
+                                CenteredScreen {
+                                    SettingsScreen(
+                                        section = null,
+                                        onOpenSection = { push(SettingsDetail(it)) },
+                                        onOpenDns = { push(Dns) },
+                                        onOpenForwarding = { push(Forwarding) },
+                                    )
+                                }
                             }
                         }
                         entry<SettingsDetail> { key ->
@@ -405,6 +466,41 @@ fun AppNavigation(
                         }
                     },
             )
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+            ) { data ->
+                Snackbar(snackbarData = data)
+            }
+
+            sharedUidRules?.let { candidates ->
+                AlertDialog(
+                    onDismissRequest = { sharedUidRules = null },
+                    title = { Text(stringResource(Res.string.ui_select_shared_uid_app)) },
+                    text = {
+                        Column {
+                            Text(stringResource(Res.string.ui_shared_uid_app_message))
+                            candidates.forEach { rule ->
+                                TextButton(
+                                    onClick = {
+                                        sharedUidRules = null
+                                        rule.packageName?.let(::openFirewallDetail)
+                                    },
+                                ) {
+                                    Text(rule.name ?: rule.packageName.orEmpty())
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        TextButton(onClick = { sharedUidRules = null }) {
+                            Text(stringResource(Res.string.menu_cancel))
+                        }
+                    },
+                )
+            }
         }
     }
 }

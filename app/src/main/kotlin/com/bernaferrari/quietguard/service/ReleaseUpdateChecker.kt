@@ -53,11 +53,11 @@ internal object ReleaseUpdateChecker {
         return try {
             val release = JSONObject(response)
             val version = release.getString("tag_name")
-            val releaseUrl = release.getString("html_url")
             val assets = release.getJSONArray("assets")
             if (assets.length() == 0) return UpdateCheckResult(UpdateCheckStatus.failed)
 
             val assetName = assets.getJSONObject(0).getString("name")
+            val releaseUrl = releasePageUrl(version)
             if (Version(currentVersion) < Version(version)) {
                 Log.i(TAG, "Update available from $currentVersion to $version")
                 UpdateCheckResult(UpdateCheckStatus.available, version, assetName, releaseUrl)
@@ -73,6 +73,14 @@ internal object ReleaseUpdateChecker {
 
     private const val TAG = "NetGuard.Update"
     private const val TIMEOUT_MS = 15_000
+    private const val RELEASE_PAGE_PREFIX =
+        "https://github.com/bernaferrari/QuietGuard/releases/tag/"
+    private val RELEASE_TAG_REGEX = Regex("v?\\d+(\\.\\d+)*(-[0-9A-Za-z]+(\\.[0-9A-Za-z]+)*)?")
+
+    internal fun releasePageUrl(tag: String): String {
+        require(RELEASE_TAG_REGEX.matches(tag)) { "Invalid release tag" }
+        return RELEASE_PAGE_PREFIX + tag
+    }
     private const val HTTP_OK = 200
     private const val HTTP_MULTIPLE_CHOICES = 299
 }

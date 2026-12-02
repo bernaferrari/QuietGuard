@@ -14,14 +14,16 @@ import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.provideContent
 import androidx.glance.layout.Box
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.padding
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
-import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.data.preferences
+import com.bernaferrari.quietguard.platform.ProtectionState
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 
 class FirewallWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
@@ -35,17 +37,18 @@ class FirewallWidget : GlanceAppWidget() {
 private fun FirewallWidgetContent() {
     val context = LocalContext.current
     val enabled = context.preferences().getBoolean("enabled", false)
-    val label =
+    val label = context.getString(ProtectionStateReporter.state.value.labelResource())
+    val action =
         if (enabled) {
-            context.getString(R.string.widget_firewall_enabled)
+            actionRunCallback<ToggleFirewallAction>()
         } else {
-            context.getString(R.string.widget_firewall_disabled)
+            actionStartActivity(ActivityMain.createEnableFirewallIntent(context))
         }
     Box(
         modifier = GlanceModifier
             .fillMaxSize()
             .padding(12.dp)
-            .clickable(actionRunCallback<ToggleFirewallAction>()),
+            .clickable(action),
     ) {
         Text(
             text = label,
@@ -53,6 +56,15 @@ private fun FirewallWidgetContent() {
         )
     }
 }
+
+internal fun ProtectionState.labelResource(): Int =
+    when (this) {
+        ProtectionState.Active -> R.string.widget_firewall_enabled
+        ProtectionState.Updating -> R.string.protection_updating
+        ProtectionState.Paused -> R.string.protection_paused
+        ProtectionState.NeedsAttention -> R.string.protection_needs_attention
+        ProtectionState.Off -> R.string.widget_firewall_disabled
+    }
 
 class FirewallWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = FirewallWidget()
@@ -65,12 +77,8 @@ class ToggleFirewallAction : ActionCallback {
         parameters: ActionParameters
     ) {
         val enabled = context.preferences().getBoolean("enabled", false)
-        context.preferences().putBoolean("enabled", !enabled)
         if (enabled) {
-            ServiceSinkhole.stop("widget", context, false)
-        } else {
-            ServiceSinkhole.start("widget", context)
+            WidgetAdmin.disableWithAutoEnable(context, "widget")
         }
-        Widgets.updateFirewall(context)
     }
 }

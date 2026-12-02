@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,6 +25,7 @@ class ActivityMain : ComponentActivity() {
     private val viewModel: MainViewModel by viewModel()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
         pendingRoute.value = intent.getStringExtra(EXTRA_ROUTE)
@@ -31,11 +33,15 @@ class ActivityMain : ComponentActivity() {
             intent.getBooleanExtra(EXTRA_ENABLE_FIREWALL, false)
 
         setContent {
+            fun startFirewall() {
+                WidgetAdmin.cancelAutoEnable(this@ActivityMain)
+                ServiceSinkhole.start("UI", this@ActivityMain)
+            }
+
             val vpnLauncher =
                 rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                     if (result.resultCode == Activity.RESULT_OK) {
-                        viewModel.setEnabled(true)
-                        ServiceSinkhole.start("UI", this@ActivityMain)
+                        startFirewall()
                     } else {
                         viewModel.setEnabled(false)
                     }
@@ -45,8 +51,7 @@ class ActivityMain : ComponentActivity() {
             val requestVpnConnection: () -> Unit = {
                 val vpnIntent = VpnService.prepare(this@ActivityMain)
                 if (vpnIntent == null) {
-                    viewModel.setEnabled(true)
-                    ServiceSinkhole.start("UI", this@ActivityMain)
+                    startFirewall()
                 } else {
                     vpnLauncher.launch(vpnIntent)
                 }
@@ -55,6 +60,7 @@ class ActivityMain : ComponentActivity() {
             val handleToggleEnabled: (Boolean) -> Unit = { enable ->
                 when {
                     !enable -> {
+                        WidgetAdmin.cancelAutoEnable(this@ActivityMain)
                         viewModel.setEnabled(false)
                         ServiceSinkhole.stop("UI", this@ActivityMain, false)
                     }
@@ -66,7 +72,7 @@ class ActivityMain : ComponentActivity() {
             LaunchedEffect(requestEnableFirewall) {
                 if (requestEnableFirewall) {
                     requestEnableFirewall = false
-                    handleToggleEnabled(true)
+                    showVpnDisclosure = true
                 }
             }
 

@@ -21,6 +21,7 @@ import android.util.Log
 import androidx.core.app.ActivityCompat
 import androidx.core.content.pm.PackageInfoCompat
 import com.bernaferrari.quietguard.data.preferences
+import com.bernaferrari.quietguard.service.underlay
 import com.bernaferrari.quietguard.netguard.isNumericAddress as nativeIsNumericAddress
 import com.bernaferrari.quietguard.shared.R
 import com.bernaferrari.quietguard.ui.theme.THEME_DEFAULT
@@ -92,25 +93,15 @@ object Util {
             context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
                 ?: return false
 
-        val activeNetwork = cm.activeNetwork
-        if (activeNetwork != null) {
-            val caps = cm.getNetworkCapabilities(activeNetwork)
-            if (
-                caps != null &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
-                return true
-            }
-        }
-
-        return false
+        val network = cm.underlay() ?: return false
+        return cm.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     }
 
     @JvmStatic
     fun isWifiActive(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
-        val active = cm?.activeNetwork ?: return false
+        val active = cm?.underlay() ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
@@ -118,32 +109,16 @@ object Util {
     @JvmStatic
     fun isMeteredNetwork(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
-        return cm?.isActiveNetworkMetered == true
-    }
-
-    @JvmStatic
-    fun getWifiSSID(context: Context): String {
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager?
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
-            val active = cm?.activeNetwork
-            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
-            val info = caps?.transportInfo as? android.net.wifi.WifiInfo
-            val ssid = info?.ssid?.trim('"')
-            if (!ssid.isNullOrBlank()) {
-                return ssid
-            }
-        }
-
-        @Suppress("DEPRECATION") val legacy = wm?.connectionInfo?.ssid
-        return legacy?.trim('"') ?: "NULL"
+        val network = cm?.underlay() ?: return false
+        return cm.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
     }
 
     @JvmStatic
     fun getNetworkType(context: Context): Int {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
-        val active = cm?.activeNetwork
+        val active = cm?.underlay()
         val caps = if (active != null) cm.getNetworkCapabilities(active) else null
         val isCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
         return if (isCellular) {
@@ -245,7 +220,7 @@ object Util {
     @JvmStatic
     fun getDefaultDNS(context: Context): List<String> {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val network = connectivity.activeNetwork ?: return emptyList()
+        val network = connectivity.underlay() ?: return emptyList()
         return connectivity.getLinkProperties(network)?.dnsServers.orEmpty().mapNotNull {
             it.hostAddress?.substringBefore('%')
         }

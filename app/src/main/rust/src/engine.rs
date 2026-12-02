@@ -8,6 +8,7 @@ mod wire;
 
 use std::{
     cmp::Ordering as SequenceOrdering,
+    collections::VecDeque,
     io::{self, ErrorKind, Read},
     net::{IpAddr, Shutdown, SocketAddr},
     os::fd::{AsRawFd, RawFd},
@@ -32,6 +33,7 @@ use socks5::{socks_connect_reply, socks_connect_reply_length};
 use wire::{is_echo_request, rewrite_dns_tcp_frames, sequence_order, syn_ack, write_packet};
 
 const TUN_YIELD: usize = 10;
+const TUN_PENDING_HIGH_WATER: usize = 1024 * 1024;
 const IPV4_SOCKET_DATAGRAM_MAX: usize = 65_535 - 20 - 8;
 const IPV6_SOCKET_DATAGRAM_MAX: usize = 65_535 - 40 - 8;
 
@@ -46,7 +48,6 @@ fn socket_datagram_limit(version: packet::Version) -> usize {
 pub(crate) struct Redirect {
     pub(crate) address: IpAddr,
     pub(crate) port: u16,
-    pub(crate) redirected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +83,10 @@ pub(crate) struct Engine {
     pcap: PcapWriter,
     max_sessions: usize,
     dns_rcode: u8,
-    forward_dns: bool,
     socks5: Option<Socks5Config>,
+    tun_pending: VecDeque<Vec<u8>>,
+    tun_pending_bytes: usize,
+    tun_write_error: Option<String>,
 }
 
 impl Engine {
@@ -99,8 +102,10 @@ impl Engine {
                 .unwrap_or(409)
                 .min(409),
             dns_rcode: 3,
-            forward_dns: false,
             socks5: None,
+            tun_pending: VecDeque::new(),
+            tun_pending_bytes: 0,
+            tun_write_error: None,
         }
     }
     pub(crate) fn statistics(&self) -> Statistics {
@@ -108,6 +113,10 @@ impl Engine {
     }
     pub(crate) fn clear(&mut self) {
         self.sessions.clear();
+        self.fragments = Default::default();
+        self.tun_pending.clear();
+        self.tun_pending_bytes = 0;
+        self.tun_write_error = None;
     }
     pub(crate) fn configure_pcap(
         &mut self,
@@ -117,12 +126,76 @@ impl Engine {
     ) -> io::Result<()> {
         self.pcap.configure(path, record_size, maximum_size)
     }
-    pub(crate) fn configure_dns(&mut self, forward_dns: bool, rcode: i32) {
+    pub(crate) fn configure_dns(&mut self, rcode: i32) {
         self.dns_rcode = u8::try_from(rcode.clamp(0, 15)).unwrap_or_default();
-        self.forward_dns = forward_dns;
     }
     pub(crate) fn configure_socks5(&mut self, socks5: Option<Socks5Config>) {
+        if self.socks5 == socks5 {
+            return;
+        }
         self.socks5 = socks5;
+        // Existing sockets were admitted for the old routing regime. Close
+        // TCP through its normal accounting path and drop datagram sockets
+        // rather than letting them bypass a newly enabled proxy.
+        for flow in self.sessions.flows() {
+            let remove_datagram = match self.sessions.get_mut(flow) {
+                Some(Session::Tcp(session)) => {
+                    session.state = TcpState::Closing;
+                    false
+                }
+                Some(Session::Udp(_)) | Some(Session::Icmp(_)) => true,
+                None => false,
+            };
+            if remove_datagram {
+                self.sessions.remove(flow);
+            }
+        }
+    }
+
+    fn poll_interests(&self) -> Vec<(RawFd, libc::c_short)> {
+        let mut interests = Vec::new();
+        for (_, session) in self.sessions.iter() {
+            match session {
+                Session::Icmp(session) if !session.stop => {
+                    interests.push((session.socket.as_raw_fd(), libc::POLLIN));
+                }
+                Session::Icmp(_) => {}
+                Session::Udp(session) => {
+                    interests.push((session.socket.as_raw_fd(), libc::POLLIN));
+                }
+                Session::Tcp(session) => {
+                    let events = match session.state {
+                        TcpState::Connecting => libc::POLLOUT,
+                        TcpState::SocksHello
+                        | TcpState::SocksAuthenticate
+                        | TcpState::SocksConnect => {
+                            if session.socks_pending_offset < session.socks_pending.len() {
+                                libc::POLLOUT
+                            } else {
+                                libc::POLLIN
+                            }
+                        }
+                        TcpState::Established | TcpState::CloseWait | TcpState::FinWait1 => {
+                            let mut events = 0;
+                            if !session.upstream_eof && session.available_send_window() != 0 {
+                                events |= libc::POLLIN;
+                            }
+                            if session.tls_inspected
+                                && session.forward.contains_key(&session.forward_sequence)
+                            {
+                                events |= libc::POLLOUT;
+                            }
+                            events
+                        }
+                        _ => 0,
+                    };
+                    if events != 0 {
+                        interests.push((session.socket.as_raw_fd(), events));
+                    }
+                }
+            }
+        }
+        interests
     }
 
     // The event loop needs each independent lifecycle primitive in order to
@@ -150,48 +223,82 @@ impl Engine {
             if clear_requested.swap(false, Ordering::AcqRel) {
                 self.clear();
             }
-            match platform::readable_or_woken(tun, wake, 50) {
-                Ok(true) => {
-                    // Match C's bounded drain: sustained tunnel traffic must
-                    // not starve sockets and timeout handling.
-                    for index in 0..TUN_YIELD {
-                        match platform::read(tun, &mut buffer) {
-                            Ok(0) => {
-                                callbacks.report_exit("VPN tunnel reached EOF");
-                                break 'events;
-                            }
-                            Ok(length) => self.handle_tun_packet(tun, &buffer[..length], callbacks),
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    ErrorKind::Interrupted | ErrorKind::WouldBlock
-                                ) =>
-                            {
-                                break;
-                            }
-                            Err(error) => {
-                                callbacks.report_exit(&format!("VPN tunnel read failed: {error}"));
-                                break 'events;
-                            }
+            self.fragments.expire();
+            if let Some(error) = self.tun_write_error.take() {
+                callbacks.report_exit(&error);
+                break;
+            }
+            let pending = !self.tun_pending.is_empty();
+            let interests = if pending {
+                Vec::new()
+            } else {
+                self.poll_interests()
+            };
+            let tun_events = if pending { libc::POLLOUT } else { libc::POLLIN };
+            let timeout_ms = if self.sessions.iter().next().is_none()
+                && self.fragments.is_empty()
+                && self.tun_pending.is_empty()
+            {
+                -1
+            } else {
+                1000
+            };
+            let tun_input_ready =
+                match platform::readable_or_woken(tun, wake, tun_events, &interests, timeout_ms) {
+                    Ok(ready) => ready,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => false,
+                    Err(error) => {
+                        callbacks.report_exit(&format!("VPN tunnel poll failed: {error}"));
+                        break;
+                    }
+                };
+            self.flush_tun_queue(tun);
+            if let Some(error) = self.tun_write_error.take() {
+                callbacks.report_exit(&error);
+                break;
+            }
+            if tun_input_ready && self.tun_pending.is_empty() {
+                // Match C's bounded drain: sustained tunnel traffic must
+                // not starve sockets and timeout handling.
+                for index in 0..TUN_YIELD {
+                    match platform::read(tun, &mut buffer) {
+                        Ok(0) => {
+                            callbacks.report_exit("VPN tunnel reached EOF");
+                            break 'events;
                         }
-                        if index + 1 == TUN_YIELD || stopping.load(Ordering::Acquire) {
+                        Ok(length) => self.handle_tun_packet(tun, &buffer[..length], callbacks),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::Interrupted | ErrorKind::WouldBlock
+                            ) =>
+                        {
                             break;
                         }
-                        match platform::readable(tun) {
-                            Ok(true) => {}
-                            Ok(false) | Err(_) => break,
+                        Err(error) => {
+                            callbacks.report_exit(&format!("VPN tunnel read failed: {error}"));
+                            break 'events;
                         }
                     }
-                }
-                Ok(false) => platform::drain_fd(wake),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => {
-                    callbacks.report_exit(&format!("VPN tunnel poll failed: {error}"));
-                    break;
+                    if index + 1 == TUN_YIELD || stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match platform::readable(tun) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => break,
+                    }
                 }
             }
-            self.drain_sockets(tun, callbacks);
-            let timeouts = self.sessions.advance_timeouts(self.max_sessions);
+            // While committed packets are waiting for TUN buffer space, do not
+            // admit more input or socket data that would only grow the backlog.
+            if self.tun_pending.is_empty() {
+                self.drain_sockets(tun, callbacks);
+            }
+            if let Some(error) = self.tun_write_error.take() {
+                callbacks.report_exit(&error);
+                break;
+            }
+            let timeouts = self.sessions.advance_timeouts();
             for (flow, sequence, acknowledgement) in timeouts.tcp_resets {
                 self.write_tcp(
                     tun,
@@ -227,7 +334,6 @@ impl Engine {
     }
 
     fn recheck_allowed(&mut self, tun: RawFd, callbacks: &mut impl Callbacks) {
-        let mut remove = Vec::new();
         let mut finish_udp = Vec::new();
         let mut resets = Vec::new();
         for flow in self.sessions.flows() {
@@ -237,15 +343,9 @@ impl Engine {
             let (uid, active, protocol) = match session {
                 Session::Icmp(icmp) => (icmp.uid, !icmp.stop, packet::ICMP),
                 Session::Udp(udp) => (udp.uid, true, packet::UDP),
-                Session::BlockedUdp { .. } => {
-                    // check_allowed removes blocked entries immediately.
-                    remove.push(flow);
-                    continue;
-                }
-                Session::ClosedUdp { .. } => continue,
                 Session::Tcp(tcp) => (
                     tcp.uid,
-                    !matches!(tcp.state, TcpState::Closing | TcpState::Closed),
+                    !matches!(tcp.state, TcpState::Closing),
                     packet::TCP,
                 ),
             };
@@ -275,12 +375,8 @@ impl Engine {
                     resets.push((flow, tcp.local_sequence, tcp.remote_sequence, acknowledge));
                     tcp.state = TcpState::Closing;
                 }
-                Session::BlockedUdp { .. } | Session::ClosedUdp { .. } => {}
             }
             debug_assert_eq!(flow.protocol, protocol);
-        }
-        for flow in remove {
-            self.sessions.remove(flow);
         }
         for flow in finish_udp {
             if let Some(usage) = self.sessions.finish_udp(flow)
@@ -346,120 +442,72 @@ impl Engine {
         self.handle_packet(tun, packet, callbacks);
     }
 
-    // Policy is intentionally evaluated before dispatch so every transport
-    // follows the same admission, DNS, and capacity rules.
-    #[allow(clippy::too_many_lines)]
+    // Policy is evaluated exactly once when a flow allocates state. Existing
+    // sessions then use the socket and redirect chosen at admission.
     fn handle_packet(&mut self, tun: RawFd, packet: Packet<'_>, callbacks: &mut impl Callbacks) {
         let flow = packet.flow;
-        // Capacity limits apply only to flows that would allocate a new
-        // session. Existing traffic must continue to make progress.
-        if self.sessions.active_len() >= self.max_sessions {
-            let drop = match packet.transport {
-                Transport::Icmp { .. } => self.sessions.active_icmp_flow(flow).is_none(),
-                Transport::Udp { .. } => {
-                    self.sessions.get_mut(flow).is_none()
-                        && (self.forward_dns || flow.destination_port != 53)
-                }
-                Transport::Tcp(header) => header.flags.syn && self.sessions.get_mut(flow).is_none(),
-                Transport::Other => false,
-            };
-            if drop {
-                return;
+        if flow.version == packet::Version::V4
+            && let Transport::Udp { payload } = packet.transport
+            && (flow.source_port == 68 || flow.destination_port == 67)
+            && dhcp::is_recognized(payload)
+        {
+            if let Some(reply) = dhcp::response(payload) {
+                let destination = if flow.source.is_unspecified() {
+                    IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                } else {
+                    flow.source
+                };
+                let reply_flow = Flow {
+                    source: IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 10, 1)),
+                    destination,
+                    source_port: 67,
+                    destination_port: 68,
+                    ..flow
+                };
+                self.write_to_tun(tun, &packet::udp_packet(reply_flow, &reply));
             }
+            return;
         }
-        let (flags, sni, new_session) = match packet.transport {
-            Transport::Udp { .. } => (
-                String::new(),
-                String::new(),
-                self.sessions.get_mut(flow).is_none(),
-            ),
+
+        let existing_uid = match self.sessions.get_mut(flow) {
+            Some(Session::Icmp(session)) => Some(session.uid),
+            Some(Session::Udp(session)) => Some(session.uid),
+            Some(Session::Tcp(session)) => Some(session.uid),
+            None => None,
+        };
+        let (flags, new_session) = match packet.transport {
+            Transport::Udp { .. } => (String::new(), self.sessions.get_mut(flow).is_none()),
             Transport::Tcp(header) => (
                 header.flags.display(),
-                tls::server_name(header.payload).unwrap_or_default(),
-                header.flags.syn,
+                header.flags.syn && self.sessions.get_mut(flow).is_none(),
             ),
             Transport::Icmp {
                 kind,
                 code,
                 message: _,
             } => (
-                String::new(),
                 format!("type {kind}/{code}"),
-                self.sessions.get_mut(flow).is_none(),
+                self.sessions.active_icmp_flow(flow).is_none(),
             ),
-            Transport::Other => (String::new(), String::new(), false),
+            Transport::Other => (String::new(), false),
         };
-        let uid =
-            if new_session || !sni.is_empty() || matches!(packet.transport, Transport::Icmp { .. })
-            {
-                callbacks.uid_for(flow)
-            } else {
-                -1
-            };
-        if !sni.is_empty() {
-            callbacks.dns_resolved(
-                &dns::ResolvedRecord {
-                    question: sni.clone(),
-                    answer_name: sni.clone(),
-                    resource: flow.destination,
-                    ttl: -1,
-                },
-                uid,
-            );
+        if new_session && self.sessions.active_len() >= self.max_sessions {
+            return;
         }
-        let data = if sni.is_empty() {
-            String::new()
+        let uid = if new_session {
+            callbacks.uid_for(flow)
         } else {
-            "sni".to_owned()
+            existing_uid.unwrap_or(-1)
         };
-        let info = PacketInfo {
-            flow,
-            flags,
-            data: data.clone(),
-            uid,
-        };
-        let policy_required = match packet.transport {
-            Transport::Udp { .. } => {
-                new_session && (self.forward_dns || flow.destination_port != 53)
-            }
-            Transport::Tcp(header) => {
-                !sni.is_empty() || (header.flags.syn && !(uid == 0 && flow.destination_port == 53))
-            }
-            Transport::Icmp { .. } | Transport::Other => true,
-        };
-        let redirect =
-            if flow.protocol == packet::UDP && flow.destination_port == 53 && !self.forward_dns {
-                Some(Redirect {
-                    address: flow.destination,
-                    port: flow.destination_port,
-                    redirected: false,
-                })
-            } else if policy_required {
-                callbacks.allow(&info)
-            } else {
-                Some(Redirect {
-                    address: flow.destination,
-                    port: flow.destination_port,
-                    redirected: false,
-                })
+        let target = if new_session {
+            let info = PacketInfo {
+                flow,
+                flags,
+                data: String::new(),
+                uid,
             };
-        let allowed = redirect.is_some() && (sni.is_empty() || !callbacks.domain_blocked(&sni));
-        if !allowed {
-            match packet.transport {
-                Transport::Udp { .. } => {
-                    if self.sessions.get_mut(flow).is_none() {
-                        self.sessions.insert(
-                            flow,
-                            Session::BlockedUdp {
-                                last_activity: Instant::now(),
-                            },
-                        );
-                    }
-                }
-                Transport::Tcp(header) => {
-                    if sni.is_empty() {
-                        return;
-                    }
+            let Some(redirect) = callbacks.allow(&info) else {
+                if let Transport::Tcp(header) = packet.transport {
                     let acknowledgement = header
                         .sequence
                         .wrapping_add(u32::try_from(header.payload.len()).unwrap_or(u32::MAX))
@@ -479,21 +527,26 @@ impl Engine {
                         &[],
                     );
                 }
-                _ => {}
+                return;
+            };
+            redirect
+        } else {
+            Redirect {
+                address: flow.destination,
+                port: flow.destination_port,
             }
+        };
+        if self.socks5.is_some() && flow.protocol != packet::TCP {
+            // SOCKS5 carries TCP only. Admitting UDP or ICMP directly would
+            // silently bypass the configured proxy.
             return;
         }
-        let target = redirect.unwrap_or(Redirect {
-            address: flow.destination,
-            port: flow.destination_port,
-            redirected: false,
-        });
         match packet.transport {
             Transport::Udp { payload } => {
-                self.handle_udp(tun, flow, target, uid, payload, callbacks);
+                self.handle_udp(flow, target, uid, payload, callbacks);
             }
             Transport::Tcp(header) => {
-                self.handle_tcp(tun, flow, target, uid, header, callbacks, true);
+                self.handle_tcp(tun, flow, target, uid, header, callbacks);
             }
             Transport::Icmp { kind, message, .. } => {
                 self.handle_icmp(flow, kind, message, uid, callbacks);
@@ -572,7 +625,6 @@ impl Engine {
 
     fn handle_udp(
         &mut self,
-        tun: RawFd,
         flow: Flow,
         target: Redirect,
         uid: i32,
@@ -597,30 +649,6 @@ impl Engine {
                 }
             };
             self.sessions.insert(flow, Session::Udp(session));
-        }
-        // This follows C's ordering: opening/registering the UDP session
-        // happens first, then DHCP is consumed locally without send()ing its
-        // request through that socket.
-        if (flow.source_port == 68 || flow.destination_port == 67) && dhcp::is_recognized(payload) {
-            if let Some(reply) = dhcp::response(payload) {
-                // check_dhcp writes 10.1.10.1 into udp_session.saddr before
-                // write_udp reverses the session endpoints. Preserve the
-                // resulting wire packet and changed lookup key safely.
-                let mutated_flow = Flow {
-                    source: IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 10, 1)),
-                    ..flow
-                };
-                self.sessions.rekey(flow, mutated_flow);
-                let c_reply_flow = Flow {
-                    source: flow.destination,
-                    destination: mutated_flow.source,
-                    source_port: 67,
-                    destination_port: 68,
-                    ..flow
-                };
-                self.write_to_tun(tun, &packet::udp_packet(c_reply_flow, &reply));
-            }
-            return;
         }
         let mut finish = false;
         if let Some(Session::Udp(session)) = self.sessions.get_mut(flow) {
@@ -647,42 +675,53 @@ impl Engine {
         }
     }
 
-    /// Mirror `parse_dns_response`: report resolved records and, when the
-    /// policy blocks the answer, return C's minimal replacement DNS message.
+    /// Validate a complete DNS response, report only allowed complete
+    /// records, and replace answers whose question, owner, or CNAME target is
+    /// blocked. `Err(())` means malformed and must not be forwarded.
     fn rewrite_dns_response(
         rcode: u8,
         flow: Flow,
         response: &[u8],
+        uid: i32,
         callbacks: &mut impl Callbacks,
-    ) -> Option<Vec<u8>> {
-        let parsed = dns::parse_response(response)?;
-        for record in &parsed.records {
-            callbacks.dns_resolved(record, -1);
-        }
-        let blocked = parsed.complete
-            && (parsed.contains_service_binding
-                || parsed
-                    .question
-                    .as_ref()
-                    .is_some_and(|(name, _)| callbacks.domain_blocked(name)));
+    ) -> Result<Option<Vec<u8>>, ()> {
+        let Some(parsed) = dns::parse_response(response) else {
+            return dns::truncated_response(response).map(Some).ok_or(());
+        };
+        let blocked = parsed.contains_service_binding
+            || parsed
+                .question
+                .as_ref()
+                .is_some_and(|(name, _)| callbacks.domain_blocked(name))
+            || parsed
+                .answer_names
+                .iter()
+                .any(|name| callbacks.domain_blocked(name))
+            || parsed
+                .cname_targets
+                .iter()
+                .any(|name| callbacks.domain_blocked(name));
         if !blocked {
-            return None;
+            for record in &parsed.records {
+                callbacks.dns_resolved(record, uid);
+            }
+            return Ok(None);
         }
-        let reply = dns::blocked_response(response, rcode)?;
+        let reply = dns::blocked_response(response, rcode).ok_or(())?;
         if let Some((name, question_type)) = parsed.question.as_ref() {
             callbacks.log_dns_blocked(&PacketInfo {
                 flow,
                 flags: String::new(),
                 data: format!("qtype {question_type} qname {name} rcode {rcode}"),
-                uid: 0,
+                uid,
             });
         }
-        Some(reply)
+        Ok(Some(reply))
     }
 
     // TCP state transitions must remain ordered with packet emission; splitting
     // this routine would force aliasing the session table during socket I/O.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     fn handle_tcp(
         &mut self,
         tun: RawFd,
@@ -691,7 +730,6 @@ impl Engine {
         uid: i32,
         header: packet::TcpHeader<'_>,
         callbacks: &mut impl Callbacks,
-        allowed: bool,
     ) {
         // Urgent data is still ordinary in-band TCP payload for this stream
         // proxy; preserve it instead of dropping the complete segment.
@@ -707,11 +745,10 @@ impl Engine {
                 }
             };
             let address = SocketAddr::new(target.address, target.port);
-            let proxy = (!target.redirected).then(|| self.socks5.clone()).flatten();
+            let proxy = self.socks5.clone();
             let connect_address = proxy.as_ref().map_or(address, |config| config.endpoint);
-            let mss = header
-                .mss
-                .unwrap_or_else(|| packet::default_mss(flow.version));
+            let default_mss = packet::default_mss(flow.version);
+            let mss = header.mss.unwrap_or(default_mss).clamp(1, default_mss);
             let window_scale = header.window_scale.unwrap_or(0).min(14);
             let session = match TcpSession::open(
                 connect_address,
@@ -726,6 +763,7 @@ impl Engine {
                 proxy.map(|config| crate::session::Socks5Session {
                     username: config.username,
                     password: config.password,
+                    target: address,
                 }),
             ) {
                 Ok(session) => session,
@@ -737,30 +775,6 @@ impl Engine {
                 }
             };
             self.sessions.insert(flow, Session::Tcp(session));
-            if !allowed {
-                // C's blocked-SNI new-session path opens the socket first,
-                // then writes a LISTEN-state RST/ACK and retains it briefly.
-                let Some(Session::Tcp(session)) = self.sessions.get_mut(flow) else {
-                    return;
-                };
-                let sequence = session.local_sequence;
-                let acknowledgement = session.remote_sequence;
-                session.state = TcpState::Closing;
-                let _ = session;
-                self.write_tcp(
-                    tun,
-                    flow,
-                    sequence,
-                    acknowledgement,
-                    0,
-                    TcpFlags {
-                        rst: true,
-                        ack: true,
-                        ..TcpFlags::default()
-                    },
-                    &[],
-                );
-            }
             return;
         }
         let Some(Session::Tcp(session)) = self.sessions.get_mut(flow) else {
@@ -778,7 +792,7 @@ impl Engine {
             );
             return;
         };
-        if matches!(session.state, TcpState::Closing | TcpState::Closed) {
+        if matches!(session.state, TcpState::Closing) {
             let sequence = session.local_sequence;
             let acknowledgement = session.remote_sequence;
             let _ = session;
@@ -805,10 +819,9 @@ impl Engine {
         session.unconfirmed = 0;
         session.send_window = u32::from(header.window) << session.send_scale;
         let mut blocked_sni = None;
-        // C queues payload before ACK processing, but rejects payload after
-        // its downstream fd is closed or after the remote FIN.
+        let mut quarantine_ack = None;
         if !header.payload.is_empty() {
-            if session.local_socket_closed || session.state == TcpState::CloseWait {
+            if session.remote_fin_shutdown {
                 let sequence = session.local_sequence;
                 let acknowledgement = session.remote_sequence;
                 session.state = TcpState::Closing;
@@ -828,43 +841,47 @@ impl Engine {
                 return;
             }
             let payload_sequence = header.sequence.wrapping_add(u32::from(header.flags.syn));
-            if session.tls_inspected {
-                session.queue(payload_sequence, header.payload, header.flags.psh);
-            } else if session.tls_client_hello.is_empty() && header.payload[0] != 22 {
-                session.tls_inspected = true;
-                session.queue(payload_sequence, header.payload, header.flags.psh);
-            } else {
-                let expected = session.tls_sequence.map_or(payload_sequence, |start| {
-                    start.wrapping_add(
-                        u32::try_from(session.tls_client_hello.len()).unwrap_or(u32::MAX),
-                    )
-                });
-                if payload_sequence == expected {
-                    session.tls_sequence.get_or_insert(payload_sequence);
-                    let total = session
-                        .tls_client_hello
-                        .len()
-                        .saturating_add(header.payload.len());
-                    if total > u16::MAX as usize {
-                        // SNI inspection is best-effort.  An oversized hello
-                        // must not retain unbounded memory or stall the TCP
-                        // stream; pass the buffered bytes through unchanged.
-                        let sequence = session.tls_sequence.take().unwrap_or(payload_sequence);
-                        let buffered = std::mem::take(&mut session.tls_client_hello);
-                        session.tls_inspected = true;
-                        session.queue(sequence, &buffered, false);
-                        session.queue(payload_sequence, header.payload, header.flags.psh);
-                    } else {
-                        session.tls_client_hello.extend_from_slice(header.payload);
-                    }
-                    if let Some(record_length) =
-                        tls::record_length_if_complete(&session.tls_client_hello)
+            session.queue(payload_sequence, header.payload, header.flags.psh);
+            if !session.tls_inspected {
+                let contiguous = contiguous_forward_bytes(session);
+                match tls::parse_client_hello(&contiguous) {
+                    tls::ClientHelloParse::NeedMore
+                        if contiguous.len() <= tls::MAX_CLIENT_HELLO =>
                     {
-                        let sequence = session.tls_sequence.take().unwrap_or(payload_sequence);
-                        let buffered = std::mem::take(&mut session.tls_client_hello);
+                        // A split ClientHello can exceed the peer's initial
+                        // congestion window. Acknowledge only bytes already in
+                        // bounded quarantine while forward_sequence retains the
+                        // upstream write cursor.
+                        let end = session
+                            .forward_sequence
+                            .wrapping_add(u32::try_from(contiguous.len()).unwrap_or(u32::MAX));
+                        if contiguous.len() != 0
+                            && sequence_order(session.remote_sequence, end)
+                                == SequenceOrdering::Less
+                        {
+                            session.remote_sequence = end;
+                            quarantine_ack = Some((
+                                session.local_sequence,
+                                session.remote_sequence,
+                                session.advertised_receive_window(),
+                            ));
+                        }
+                    }
+                    tls::ClientHelloParse::NeedMore => {
+                        // A structurally valid TLS prefix beyond the bounded
+                        // ClientHello size is rejected rather than silently
+                        // reclassified as ordinary non-TLS traffic.
+                        session.state = TcpState::Closing;
+                        blocked_sni = Some((session.local_sequence, session.remote_sequence));
+                    }
+                    tls::ClientHelloParse::NotClientHello => {
+                        // Invalid input is not TLS. Release the first-seen
+                        // queued bytes rather than stalling inspection.
                         session.tls_inspected = true;
-                        let sni = tls::server_name(&buffered[..record_length]).unwrap_or_default();
-                        if !sni.is_empty() {
+                    }
+                    tls::ClientHelloParse::Complete { server_name } => {
+                        session.tls_inspected = true;
+                        if let Some(sni) = server_name {
                             callbacks.dns_resolved(
                                 &dns::ResolvedRecord {
                                     question: sni.clone(),
@@ -872,16 +889,13 @@ impl Engine {
                                     resource: flow.destination,
                                     ttl: -1,
                                 },
-                                uid,
+                                session.uid,
                             );
                             if callbacks.domain_blocked(&sni) {
                                 session.state = TcpState::Closing;
                                 blocked_sni =
                                     Some((session.local_sequence, session.remote_sequence));
                             }
-                        }
-                        if blocked_sni.is_none() {
-                            session.queue(sequence, &buffered, header.flags.psh);
                         }
                     }
                 }
@@ -914,80 +928,68 @@ impl Engine {
             return;
         }
         if header.flags.ack {
-            if header.acknowledgement.wrapping_add(1) == session.local_sequence {
-                if session.state == TcpState::Established {
-                    let _ = platform::enable_tcp_keepalive(session.socket.as_raw_fd());
+            match sequence_order(header.acknowledgement, session.local_sequence) {
+                SequenceOrdering::Greater => {
+                    session.state = TcpState::Closing;
+                    let sequence = session.local_sequence;
+                    let acknowledgement = session.remote_sequence;
+                    let _ = session;
+                    self.write_tcp(
+                        tun,
+                        flow,
+                        sequence,
+                        acknowledgement,
+                        0,
+                        TcpFlags {
+                            rst: true,
+                            ..TcpFlags::default()
+                        },
+                        &[],
+                    );
+                    return;
                 }
-            } else {
-                match sequence_order(header.acknowledgement, session.local_sequence) {
-                    SequenceOrdering::Equal => session.acknowledged = header.acknowledgement,
-                    SequenceOrdering::Less => {
-                        if sequence_order(session.acknowledged, header.acknowledgement)
-                            == SequenceOrdering::Less
-                        {
-                            session.acknowledged = header.acknowledgement;
-                        }
-                        return;
-                    }
-                    SequenceOrdering::Greater => {
-                        session.state = TcpState::Closing;
-                        let sequence = session.local_sequence;
-                        let acknowledgement = session.remote_sequence;
-                        let _ = session;
-                        self.write_tcp(
-                            tun,
-                            flow,
-                            sequence,
-                            acknowledgement,
-                            0,
-                            TcpFlags {
-                                rst: true,
-                                ..TcpFlags::default()
-                            },
-                            &[],
-                        );
-                        return;
+                SequenceOrdering::Equal | SequenceOrdering::Less => {
+                    if sequence_order(session.acknowledged, header.acknowledgement)
+                        != SequenceOrdering::Greater
+                    {
+                        session.acknowledged = header.acknowledgement;
                     }
                 }
             }
-        }
-        if header.flags.ack {
-            match session.state {
-                TcpState::SynReceived => session.state = TcpState::Established,
-                TcpState::LastAck => session.state = TcpState::Closing,
-                _ => {}
+            if header.acknowledgement == session.local_sequence {
+                match session.state {
+                    TcpState::SynReceived => {
+                        session.state = TcpState::Established;
+                        let _ = platform::enable_tcp_keepalive(session.socket.as_raw_fd());
+                    }
+                    TcpState::LastAck => session.state = TcpState::Closing,
+                    _ => {}
+                }
             }
         }
-        let fin = if header.flags.fin {
+        if header.flags.fin {
+            let payload_sequence = header.sequence.wrapping_add(u32::from(header.flags.syn));
             session.pending_fin = Some(
-                header
-                    .sequence
+                payload_sequence
                     .wrapping_add(u32::try_from(header.payload.len()).unwrap_or(u32::MAX)),
             );
-            session.state = match session.state {
-                TcpState::Established => TcpState::CloseWait,
-                TcpState::FinWait1 => TcpState::Closed,
-                state => state,
-            };
-            if session.forward.is_empty() {
-                let acknowledgement = session
-                    .pending_fin
-                    .take()
-                    .unwrap_or(session.remote_sequence)
-                    .wrapping_add(1);
-                session.remote_sequence = acknowledgement;
-                Some((
-                    session.local_sequence,
-                    acknowledgement,
-                    session.advertised_receive_window(),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        }
+        let fin = consume_pending_fin(session);
         let _ = session;
+        if let Some((sequence, acknowledgement, window)) = quarantine_ack {
+            self.write_tcp(
+                tun,
+                flow,
+                sequence,
+                acknowledgement,
+                window,
+                TcpFlags {
+                    ack: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            );
+        }
         if let Some((sequence, acknowledgement, window)) = fin {
             self.write_tcp(
                 tun,
@@ -1052,11 +1054,18 @@ impl Engine {
                         session.received += length as u64;
                         session.last_activity = Instant::now();
                         let mut response = buffer[..length].to_vec();
-                        if flow.destination_port == 53
-                            && let Some(reply) =
-                                Self::rewrite_dns_response(dns_rcode, *flow, &response, callbacks)
-                        {
-                            response = reply;
+                        if flow.destination_port == 53 {
+                            match Self::rewrite_dns_response(
+                                dns_rcode,
+                                *flow,
+                                &response,
+                                session.uid,
+                                callbacks,
+                            ) {
+                                Ok(Some(reply)) => response = reply,
+                                Ok(None) => {}
+                                Err(()) => continue,
+                            }
                         }
                         packets.push(packet::udp_reply(*flow, &response));
                         // C changes DNS sessions to UDP_FINISHING after their
@@ -1199,49 +1208,54 @@ impl Engine {
                 }
                 continue;
             }
-            if !matches!(session.state, TcpState::Established | TcpState::CloseWait) {
+            if !matches!(
+                session.state,
+                TcpState::Established | TcpState::CloseWait | TcpState::FinWait1
+            ) {
                 continue;
             }
             let mut acknowledged = false;
             let mut reset = false;
-            let mut receive_buffer =
-                platform::tcp_send_buffer_available(session.socket.as_raw_fd());
-            loop {
-                let expected = session.remote_sequence;
+            while session.tls_inspected {
+                let expected = session.forward_sequence;
                 let mut complete = None;
                 let write_result = {
                     let Some(segment) = session.forward.get_mut(&expected) else {
                         break;
                     };
-                    if u32::try_from(segment.data.len().saturating_sub(segment.sent))
-                        .unwrap_or(u32::MAX)
-                        >= receive_buffer
-                    {
-                        break;
-                    }
                     let result = platform::send_tcp(
                         session.socket.as_raw_fd(),
                         &segment.data[segment.sent..],
                         !segment.psh,
                     );
-                    if let Ok(sent) = result {
-                        segment.sent += sent;
-                        complete =
-                            (segment.sent == segment.data.len()).then_some(segment.data.len());
+                    match result {
+                        Ok(0) => Err(io::Error::new(
+                            ErrorKind::WriteZero,
+                            "upstream TCP send made no progress",
+                        )),
+                        Ok(sent) => {
+                            segment.sent += sent;
+                            complete =
+                                (segment.sent == segment.data.len()).then_some(segment.data.len());
+                            Ok(sent)
+                        }
+                        Err(error) => Err(error),
                     }
-                    result
                 };
                 match write_result {
                     Ok(sent) => {
                         session.sent += sent as u64;
-                        receive_buffer =
-                            receive_buffer.saturating_sub(u32::try_from(sent).unwrap_or(u32::MAX));
-                        acknowledged = acknowledged || sent > 0;
+                        acknowledged = true;
                         if let Some(length) = complete {
                             session.forward.remove(&expected);
-                            session.remote_sequence = session
-                                .remote_sequence
+                            session.forward_sequence = session
+                                .forward_sequence
                                 .wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));
+                            if sequence_order(session.remote_sequence, session.forward_sequence)
+                                == SequenceOrdering::Less
+                            {
+                                session.remote_sequence = session.forward_sequence;
+                            }
                         } else {
                             break;
                         }
@@ -1290,15 +1304,12 @@ impl Engine {
                     &[],
                 ));
             }
-            if session.forward.is_empty()
-                && let Some(fin_sequence) = session.pending_fin.take()
-            {
-                session.remote_sequence = fin_sequence.wrapping_add(1);
+            if let Some((sequence, acknowledgement, window)) = consume_pending_fin(session) {
                 packets.push(packet::tcp_reply(
                     *flow,
-                    session.local_sequence,
-                    session.remote_sequence,
-                    session.advertised_receive_window(),
+                    sequence,
+                    acknowledgement,
+                    window,
                     TcpFlags {
                         ack: true,
                         ..TcpFlags::default()
@@ -1306,20 +1317,17 @@ impl Engine {
                     &[],
                 ));
             }
-            let available_window = session.available_send_window();
+            let mut available_window = session.available_send_window();
             if available_window == 0 {
                 let now = Instant::now();
                 if session
                     .last_keep_alive
                     .is_none_or(|last| now.duration_since(last).as_millis() >= 100)
                 {
-                    // C temporarily decrements remote_seq for this ACK, then
-                    // restores it. The packet is a TCP keep-alive probe that
-                    // asks the peer to refresh its advertised send window.
                     packets.push(packet::tcp_reply(
                         *flow,
-                        session.local_sequence,
-                        session.remote_sequence.wrapping_sub(1),
+                        session.local_sequence.wrapping_sub(1),
+                        session.remote_sequence,
                         session.advertised_receive_window(),
                         TcpFlags {
                             ack: true,
@@ -1329,109 +1337,113 @@ impl Engine {
                     ));
                     session.last_keep_alive = Some(now);
                 }
+            }
+            let mut read_error = false;
+            if !session.upstream_eof && available_window != 0 {
+                let read_limit = usize::try_from(available_window)
+                    .unwrap_or(MTU)
+                    .min(usize::from(session.mss))
+                    .min(usize::from(packet::default_mss(flow.version)))
+                    .max(1);
+                let mut buffer = vec![0_u8; read_limit];
+                match session.socket.read(&mut buffer) {
+                    Ok(0) => {
+                        session.upstream_eof = true;
+                        // A partial length-prefixed DNS message is not a
+                        // response and must never be forwarded raw.
+                        session.dns_response.clear();
+                    }
+                    Ok(length) => {
+                        session.received += length as u64;
+                        session.last_activity = Instant::now();
+                        let response = if flow.destination_port == 53 {
+                            session.dns_response.extend_from_slice(&buffer[..length]);
+                            rewrite_dns_tcp_frames(
+                                &mut session.dns_response,
+                                dns_rcode,
+                                *flow,
+                                session.uid,
+                                callbacks,
+                            )
+                        } else {
+                            buffer[..length].to_vec()
+                        };
+                        session.pending_downstream.extend(response);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => read_error = true,
+                }
+            }
+            if read_error {
+                session.state = TcpState::Closing;
+                packets.push(packet::tcp_reply(
+                    *flow,
+                    session.local_sequence,
+                    session.remote_sequence,
+                    0,
+                    TcpFlags {
+                        rst: true,
+                        ..TcpFlags::default()
+                    },
+                    &[],
+                ));
                 continue;
             }
-            let read_limit = usize::try_from(available_window)
-                .unwrap_or(MTU)
-                .min(usize::from(session.mss))
-                .min(MTU);
-            let mut buffer = vec![0_u8; read_limit];
-            match session.socket.read(&mut buffer) {
-                Ok(0) => {
-                    if !session.forward.is_empty() {
-                        session.state = TcpState::Closing;
-                        packets.push(packet::tcp_reply(
-                            *flow,
-                            session.local_sequence,
-                            session.remote_sequence,
-                            0,
-                            TcpFlags {
-                                rst: true,
-                                ..TcpFlags::default()
-                            },
-                            &[],
-                        ));
-                        continue;
-                    }
-                    let pending_dns = if flow.destination_port == 53 {
-                        std::mem::take(&mut session.dns_response)
-                    } else {
-                        Vec::new()
-                    };
-                    packets.push(packet::tcp_reply(
-                        *flow,
-                        session.local_sequence,
-                        session.remote_sequence,
-                        session.advertised_receive_window(),
-                        TcpFlags {
-                            ack: true,
-                            fin: true,
-                            ..TcpFlags::default()
-                        },
-                        &pending_dns,
-                    ));
-                    session.local_sequence = session
-                        .local_sequence
-                        .wrapping_add(u32::try_from(pending_dns.len()).unwrap_or(u32::MAX))
-                        .wrapping_add(1);
-                    let _ = session.socket.shutdown(Shutdown::Both);
-                    session.local_socket_closed = true;
-                    session.state = match session.state {
-                        TcpState::Established => TcpState::FinWait1,
-                        TcpState::CloseWait => TcpState::LastAck,
-                        state => state,
-                    };
+            while available_window != 0 && !session.pending_downstream.is_empty() {
+                let length = session
+                    .pending_downstream
+                    .len()
+                    .min(usize::try_from(available_window).unwrap_or(usize::MAX))
+                    .min(usize::from(session.mss))
+                    .min(usize::from(packet::default_mss(flow.version)));
+                if length == 0 {
+                    break;
                 }
-                Ok(length) => {
-                    session.received += length as u64;
-                    session.last_activity = Instant::now();
-                    let response = if flow.destination_port == 53 {
-                        session.dns_response.extend_from_slice(&buffer[..length]);
-                        rewrite_dns_tcp_frames(
-                            &mut session.dns_response,
-                            dns_rcode,
-                            *flow,
-                            callbacks,
-                        )
-                    } else {
-                        buffer[..length].to_vec()
-                    };
-                    if response.is_empty() {
-                        continue;
-                    }
-                    packets.push(packet::tcp_reply(
-                        *flow,
-                        session.local_sequence,
-                        session.remote_sequence,
-                        session.advertised_receive_window(),
-                        TcpFlags {
-                            ack: true,
-                            psh: true,
-                            ..TcpFlags::default()
-                        },
-                        &response,
-                    ));
-                    session.local_sequence = session
-                        .local_sequence
-                        .wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));
-                    session.unconfirmed = session.unconfirmed.saturating_add(1);
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => {
-                    session.state = TcpState::Closing;
-                    packets.push(packet::tcp_reply(
-                        *flow,
-                        session.local_sequence,
-                        session.remote_sequence,
-                        0,
-                        TcpFlags {
-                            rst: true,
-                            ..TcpFlags::default()
-                        },
-                        &[],
-                    ));
-                }
+                let payload: Vec<_> = session.pending_downstream.drain(..length).collect();
+                packets.push(packet::tcp_reply(
+                    *flow,
+                    session.local_sequence,
+                    session.remote_sequence,
+                    session.advertised_receive_window(),
+                    TcpFlags {
+                        ack: true,
+                        psh: true,
+                        ..TcpFlags::default()
+                    },
+                    &payload,
+                ));
+                let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                session.local_sequence = session.local_sequence.wrapping_add(length);
+                session.unconfirmed = session.unconfirmed.saturating_add(1);
+                available_window = available_window.saturating_sub(length);
+            }
+            if session.upstream_eof
+                && session.pending_downstream.is_empty()
+                && !session.downstream_fin_written
+            {
+                packets.push(packet::tcp_reply(
+                    *flow,
+                    session.local_sequence,
+                    session.remote_sequence,
+                    session.advertised_receive_window(),
+                    TcpFlags {
+                        ack: true,
+                        fin: true,
+                        ..TcpFlags::default()
+                    },
+                    &[],
+                ));
+                session.local_sequence = session.local_sequence.wrapping_add(1);
+                session.downstream_fin_written = true;
+                session.state = match session.state {
+                    TcpState::Established => TcpState::FinWait1,
+                    TcpState::CloseWait => TcpState::LastAck,
+                    state => state,
+                };
             }
         }
         for packet in packets {
@@ -1465,21 +1477,128 @@ impl Engine {
     }
 
     fn write_to_tun(&mut self, tun: RawFd, packet: &[u8]) {
-        if let Err(error) = write_packet(tun, packet) {
-            platform::log(&format!("VPN tunnel write failed: {error}"));
+        if self.tun_write_error.is_some() {
             return;
         }
+        if !self.tun_pending.is_empty() {
+            self.queue_tun_packet(packet);
+            return;
+        }
+        match write_packet(tun, packet) {
+            Ok(()) => self.record_tun_packet(packet),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.queue_tun_packet(packet);
+            }
+            Err(error) => {
+                self.tun_write_error = Some(format!("VPN tunnel write failed: {error}"));
+                platform::log(
+                    self.tun_write_error
+                        .as_deref()
+                        .unwrap_or("VPN tunnel write failed"),
+                );
+            }
+        }
+    }
+
+    fn queue_tun_packet(&mut self, packet: &[u8]) {
+        if self.tun_pending_bytes.saturating_add(packet.len()) > TUN_PENDING_HIGH_WATER {
+            self.tun_write_error = Some(format!(
+                "VPN tunnel write backlog exceeded {TUN_PENDING_HIGH_WATER} bytes"
+            ));
+            platform::log(
+                self.tun_write_error
+                    .as_deref()
+                    .unwrap_or("VPN tunnel overflow"),
+            );
+            return;
+        }
+        self.tun_pending_bytes += packet.len();
+        self.tun_pending.push_back(packet.to_vec());
+        self.record_tun_packet(packet);
+    }
+
+    fn flush_tun_queue(&mut self, tun: RawFd) {
+        if self.tun_write_error.is_some() {
+            return;
+        }
+        while let Some(packet) = self.tun_pending.front() {
+            match write_packet(tun, packet) {
+                Ok(()) => {
+                    self.tun_pending_bytes = self.tun_pending_bytes.saturating_sub(packet.len());
+                    self.tun_pending.pop_front();
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    self.tun_write_error = Some(format!("VPN tunnel write failed: {error}"));
+                    platform::log(
+                        self.tun_write_error
+                            .as_deref()
+                            .unwrap_or("VPN tunnel write failed"),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    fn record_tun_packet(&mut self, packet: &[u8]) {
         if let Err(error) = self.pcap.write(packet) {
             platform::log(&format!("pcap write failed: {error}"));
         }
     }
 }
 
+fn contiguous_forward_bytes(session: &TcpSession) -> Vec<u8> {
+    let mut position = session.forward_sequence;
+    let mut bytes = Vec::new();
+    // Inspection must never turn a large or fragmented input stream into
+    // unbounded CPU/copy work. 64 KiB is the protocol bound; a small tail
+    // allowance lets the parser observe that an otherwise valid prefix crossed
+    // it instead of mistaking the input for non-TLS.
+    while bytes.len() <= tls::MAX_CLIENT_HELLO + 512 {
+        let Some(segment) = session.forward.get(&position) else {
+            break;
+        };
+        bytes.extend_from_slice(&segment.data);
+        position = position.wrapping_add(u32::try_from(segment.data.len()).unwrap_or(u32::MAX));
+    }
+    bytes
+}
+
+fn consume_pending_fin(session: &mut TcpSession) -> Option<(u32, u32, u16)> {
+    let pending = session.pending_fin?;
+    if pending != session.forward_sequence {
+        return None;
+    }
+    session.pending_fin.take();
+    session.forward_sequence = session.forward_sequence.wrapping_add(1);
+    session.remote_sequence = if session.remote_sequence == pending {
+        session.remote_sequence.wrapping_add(1)
+    } else {
+        session.remote_sequence
+    };
+    if !session.remote_fin_shutdown {
+        let _ = session.socket.shutdown(Shutdown::Write);
+        session.remote_fin_shutdown = true;
+    }
+    session.state = match session.state {
+        TcpState::Established => TcpState::CloseWait,
+        TcpState::FinWait1 if session.acknowledged == session.local_sequence => TcpState::Closing,
+        TcpState::FinWait1 => TcpState::LastAck,
+        state => state,
+    };
+    Some((
+        session.local_sequence,
+        session.remote_sequence,
+        session.advertised_receive_window(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         io::{ErrorKind, Read, Write},
-        net::{IpAddr, Ipv4Addr, TcpListener},
+        net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
         os::fd::AsRawFd,
         os::unix::net::UnixStream,
         sync::mpsc,
@@ -1512,7 +1631,6 @@ mod tests {
             Some(Redirect {
                 address: packet.flow.destination,
                 port: packet.flow.destination_port,
-                redirected: false,
             })
         }
 
@@ -1539,139 +1657,153 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepts_the_correct_echo_request_type_for_each_ip_version() {
-        assert!(is_echo_request(Version::V4, 8));
-        assert!(!is_echo_request(Version::V4, 128));
-        assert!(is_echo_request(Version::V6, 128));
-        assert!(!is_echo_request(Version::V6, 8));
-    }
-
-    #[test]
-    fn clears_sessions_after_a_run_exit() {
-        let (tun, peer) = UnixStream::pair().expect("tunnel pair");
-        drop(peer); // Make the engine observe C's tunnel-EOF exit path.
-        let flow = Flow {
+    fn flow(protocol: u8, destination: IpAddr, destination_port: u16) -> Flow {
+        Flow {
             version: Version::V4,
-            protocol: packet::UDP,
+            protocol,
             source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-            source_port: 40000,
-            destination_port: 123,
-        };
-        let mut engine = Engine::new();
-        engine.sessions.insert(
-            flow,
-            Session::ClosedUdp {
-                last_activity: Instant::now(),
-            },
-        );
-        let wake = platform::WakePipe::new().expect("wake pipe");
-        let stopping = AtomicBool::new(false);
-        let clear = AtomicBool::new(false);
-        let stats = std::array::from_fn(|_| AtomicI32::new(0));
-        let mut callbacks = TestCallbacks::default();
-        engine.run(
-            tun.as_raw_fd(),
-            wake.reader(),
-            &stopping,
-            &clear,
-            &stats,
-            &mut callbacks,
-            &mut |_| {},
-        );
-
-        assert!(engine.sessions.get_mut(flow).is_none());
-        assert_eq!(callbacks.exits.len(), 1);
-    }
-
-    #[test]
-    fn uses_the_original_socket_datagram_limits() {
-        assert_eq!(socket_datagram_limit(Version::V4), 65_507);
-        assert_eq!(socket_datagram_limit(Version::V6), 65_487);
-    }
-
-    #[test]
-    fn validates_socks5_connect_reply_address_forms() {
-        assert!(socks_connect_reply(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
-        assert!(socks_connect_reply(&[
-            5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80
-        ]));
-        assert!(socks_connect_reply(&[
-            5, 0, 0, 3, 3, b'f', b'o', b'o', 0, 80
-        ]));
-        assert!(!socks_connect_reply(&[5, 5, 0, 1, 127, 0, 0, 1, 0, 80]));
-        assert!(!socks_connect_reply(&[
-            5, 0, 42, 3, 3, b'f', b'o', b'o', 0, 80
-        ]));
-        assert_eq!(
-            socks_connect_reply_length(&[5, 0, 0, 1]).expect("partial reply"),
-            None
-        );
-    }
-
-    #[test]
-    fn orders_wrapping_tcp_sequences_like_rfc_1982() {
-        assert_eq!(sequence_order(10, 10), SequenceOrdering::Equal);
-        assert_eq!(sequence_order(10, 11), SequenceOrdering::Less);
-        assert_eq!(sequence_order(u32::MAX, 0), SequenceOrdering::Less);
-        assert_eq!(sequence_order(0, u32::MAX), SequenceOrdering::Greater);
-    }
-
-    #[test]
-    fn rewrites_blocked_dns_for_udp_and_tcp_payloads() {
-        let dns = [
-            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x',
-            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0,
-            1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
-        ];
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            destination,
             source_port: 42000,
-            destination_port: 53,
-        };
-        let mut callbacks = TestCallbacks {
-            block_domains: true,
-            ..TestCallbacks::default()
-        };
-        let replacement = Engine::rewrite_dns_response(3, flow, &dns, &mut callbacks)
-            .expect("blocked DNS response");
-        assert_eq!(replacement.len(), 33);
-        assert_eq!(&replacement[6..12], &[0; 6]);
-        assert_eq!(callbacks.blocked_dns.len(), 1);
-        assert_eq!(
-            callbacks.blocked_dns[0].data,
-            "qtype 1 qname www.example.com rcode 3"
-        );
-
-        let mut tcp_payload = Vec::from((dns.len() as u16).to_be_bytes());
-        tcp_payload.extend_from_slice(&dns);
-        tcp_payload[2..2 + replacement.len()].copy_from_slice(&replacement);
-        // C preserves the framing length while replacing the DNS header and
-        // question in-place for a TCP read.
-        assert_eq!(&tcp_payload[..2], &(dns.len() as u16).to_be_bytes());
-        assert_eq!(&tcp_payload[8..14], &[0; 6]);
-
-        let mut framed = Vec::from((dns.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&dns);
-        let split = 9;
-        let mut buffered = framed[..split].to_vec();
-        assert!(rewrite_dns_tcp_frames(&mut buffered, 3, flow, &mut callbacks).is_empty());
-        assert_eq!(buffered, framed[..split]);
-        buffered.extend_from_slice(&framed[split..]);
-        let rewritten = rewrite_dns_tcp_frames(&mut buffered, 3, flow, &mut callbacks);
-        assert!(buffered.is_empty());
-        let length = usize::from(u16::from_be_bytes([rewritten[0], rewritten[1]]));
-        assert_eq!(length + 2, rewritten.len());
-        assert_eq!(&rewritten[8..14], &[0; 6]);
+            destination_port,
+        }
     }
 
-    #[test]
-    fn reports_tls_sni_and_uses_the_c_policy_packet_marker() {
-        let host = b"example.com";
+    fn tcp_packet(
+        flow: Flow,
+        sequence: u32,
+        acknowledgement: u32,
+        flags: TcpFlags,
+        payload: &[u8],
+    ) -> Packet<'_> {
+        Packet {
+            flow,
+            transport: Transport::Tcp(TcpHeader {
+                sequence,
+                acknowledgement,
+                window: u16::MAX,
+                flags,
+                payload,
+                mss: if flags.syn { Some(1460) } else { None },
+                window_scale: if flags.syn { Some(0) } else { None },
+            }),
+        }
+    }
+
+    struct TcpFixture {
+        engine: Engine,
+        callbacks: TestCallbacks,
+        tun: UnixStream,
+        peer: UnixStream,
+        listener: TcpListener,
+        flow: Flow,
+        client_sequence: u32,
+        local_sequence: u32,
+    }
+
+    fn read_tunnel(fixture: &mut TcpFixture, predicate: impl Fn(&Packet<'_>) -> bool) -> Vec<u8> {
+        let mut reply = [0_u8; MTU];
+        for _ in 0..2_000 {
+            fixture
+                .engine
+                .drain_sockets(fixture.tun.as_raw_fd(), &mut fixture.callbacks);
+            match fixture.peer.read(&mut reply) {
+                Ok(length) => {
+                    let bytes = reply[..length].to_vec();
+                    if let Ok(packet) = packet::parse(&bytes)
+                        && predicate(&packet)
+                    {
+                        return bytes;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
+                Err(error) => panic!("tunnel read failed: {error}"),
+            }
+        }
+        panic!("timed out waiting for tunnel packet");
+    }
+
+    fn open_tcp_fixture() -> TcpFixture {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let (tun, peer) = UnixStream::pair().expect("tunnel pair");
+        peer.set_nonblocking(true).expect("nonblocking peer");
+        let flow = flow(packet::TCP, IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let mut fixture = TcpFixture {
+            engine: Engine::new(),
+            callbacks: TestCallbacks::default(),
+            tun,
+            peer,
+            listener,
+            flow,
+            client_sequence: 101,
+            local_sequence: 0,
+        };
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                flow,
+                100,
+                0,
+                TcpFlags {
+                    syn: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut fixture.callbacks,
+        );
+        let syn_ack = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader {
+                    flags: TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..
+                    },
+                    ..
+                })
+            )
+        });
+        let syn_ack = packet::parse(&syn_ack).expect("SYN/ACK packet");
+        let Transport::Tcp(header) = syn_ack.transport else {
+            panic!("expected TCP SYN/ACK");
+        };
+        fixture.local_sequence = header.sequence.wrapping_add(1);
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                flow,
+                fixture.client_sequence,
+                fixture.local_sequence,
+                TcpFlags {
+                    ack: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut fixture.callbacks,
+        );
+        fixture
+    }
+
+    fn accept_server(fixture: &TcpFixture) -> TcpStream {
+        loop {
+            match fixture.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true).expect("nonblocking server");
+                    return stream;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    }
+
+    fn tls_hello(host: &[u8]) -> Vec<u8> {
         let extension_length = 2 + 1 + 2 + host.len();
         let extensions_length = 4 + extension_length + 4;
         let handshake_length = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extensions_length;
@@ -1694,91 +1826,81 @@ mod tests {
         hello.extend_from_slice(&(host.len() as u16).to_be_bytes());
         hello.extend_from_slice(host);
         hello.extend_from_slice(&[0, 10, 0, 0]);
+        hello
+    }
 
+    #[test]
+    fn accepts_the_correct_echo_request_type_for_each_ip_version() {
+        assert!(is_echo_request(Version::V4, 8));
+        assert!(!is_echo_request(Version::V4, 128));
+        assert!(is_echo_request(Version::V6, 128));
+        assert!(!is_echo_request(Version::V6, 8));
+    }
+
+    #[test]
+    fn udp_dns_is_policy_admitted_and_denial_allocates_nothing() {
         let (tun, _peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-            source_port: 42000,
-            destination_port: 443,
-        };
-        let packet = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 100,
-                acknowledgement: 0,
-                window: u16::MAX,
-                flags: TcpFlags {
-                    syn: true,
-                    ..TcpFlags::default()
-                },
-                payload: &hello,
-                mss: Some(1460),
-                window_scale: Some(0),
-            }),
-        };
+        let dns_flow = flow(packet::UDP, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let payload = [0_u8; 12];
         let mut engine = Engine::new();
         let mut callbacks = TestCallbacks {
-            block_domains: true,
+            deny_all: true,
             ..TestCallbacks::default()
         };
-        engine.handle_packet(tun.as_raw_fd(), packet, &mut callbacks);
-
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            Packet {
+                flow: dns_flow,
+                transport: Transport::Udp { payload: &payload },
+            },
+            &mut callbacks,
+        );
         assert_eq!(callbacks.allowed_packets.len(), 1);
-        assert_eq!(callbacks.allowed_packets[0].data, "sni");
-        assert_eq!(callbacks.resolved_records.len(), 1);
-        assert_eq!(callbacks.resolved_records[0].question, "example.com");
-        assert_eq!(callbacks.resolved_records[0].ttl, -1);
+        assert!(engine.sessions.get_mut(dns_flow).is_none());
+
+        callbacks.deny_all = false;
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            Packet {
+                flow: dns_flow,
+                transport: Transport::Udp { payload: &payload },
+            },
+            &mut callbacks,
+        );
+        assert_eq!(callbacks.allowed_packets.len(), 2);
+        assert!(matches!(
+            engine.sessions.get_mut(dns_flow),
+            Some(Session::Udp(_))
+        ));
     }
 
     #[test]
-    fn resets_a_tcp_packet_for_an_unknown_session() {
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            source_port: 42000,
-            destination_port: 443,
-        };
-        let packet = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 123,
-                acknowledgement: 456,
-                window: 0,
-                flags: TcpFlags {
-                    ack: true,
-                    ..TcpFlags::default()
-                },
-                payload: &[],
-                mss: None,
-                window_scale: None,
-            }),
-        };
+    fn socks_configuration_rejects_non_tcp_allocation() {
+        let (tun, _peer) = UnixStream::pair().expect("tunnel pair");
+        let dns_flow = flow(packet::UDP, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
         let mut engine = Engine::new();
-        engine.handle_packet(tun.as_raw_fd(), packet, &mut TestCallbacks::default());
-        let mut reply = [0_u8; MTU];
-        let length = peer.read(&mut reply).expect("RST packet");
-        let Packet {
-            transport: Transport::Tcp(header),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed RST")
-        else {
-            panic!("expected TCP RST");
-        };
-        assert!(header.flags.rst);
-        assert!(!header.flags.ack);
-        assert_eq!(header.sequence, 456);
+        engine.configure_socks5(Some(Socks5Config {
+            endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
+            username: String::new(),
+            password: String::new(),
+        }));
+        let mut callbacks = TestCallbacks::default();
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            Packet {
+                flow: dns_flow,
+                transport: Transport::Udp { payload: &[0; 12] },
+            },
+            &mut callbacks,
+        );
+        assert_eq!(callbacks.allowed_packets.len(), 1);
+        assert!(engine.sessions.get_mut(dns_flow).is_none());
     }
 
     #[test]
-    fn dhcp_reply_retains_c_session_mutation_and_wire_endpoints() {
+    fn dhcp_reply_is_ipv4_local_and_allocates_no_session() {
         let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
+        let dhcp_flow = Flow {
             version: Version::V4,
             protocol: packet::UDP,
             source: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -1795,7 +1917,7 @@ mod tests {
         engine.handle_packet(
             tun.as_raw_fd(),
             Packet {
-                flow,
+                flow: dhcp_flow,
                 transport: Transport::Udp { payload: &request },
             },
             &mut TestCallbacks::default(),
@@ -1803,362 +1925,111 @@ mod tests {
         let mut reply = [0_u8; MTU];
         let length = peer.read(&mut reply).expect("DHCP reply");
         let packet = packet::parse(&reply[..length]).expect("parsed DHCP reply");
-        assert_eq!(packet.flow.source, flow.destination);
-        assert_eq!(
-            packet.flow.destination,
-            IpAddr::V4(Ipv4Addr::new(10, 1, 10, 1))
-        );
-        assert!(engine.sessions.get_mut(flow).is_none());
-        assert!(
-            engine
-                .sessions
-                .get_mut(Flow {
-                    source: IpAddr::V4(Ipv4Addr::new(10, 1, 10, 1)),
-                    ..flow
-                })
-                .is_some()
-        );
+        assert_eq!(packet.flow.source, IpAddr::V4(Ipv4Addr::new(10, 1, 10, 1)));
+        assert_eq!(packet.flow.destination, IpAddr::V4(Ipv4Addr::BROADCAST));
+        assert!(engine.sessions.get_mut(dhcp_flow).is_none());
     }
 
     #[test]
-    fn rechecks_retained_sessions_before_a_new_run() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 42000,
-            destination_port: port,
-        };
-        let mut tcp = TcpSession::open(
-            SocketAddr::new(flow.destination, port),
-            |_| Ok(()),
-            42,
-            200,
-            101,
-            1460,
-            0,
-            u16::MAX.into(),
-            0,
-            None,
-        )
-        .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
-        tcp.state = TcpState::Established;
-        let blocked_flow = Flow {
-            protocol: packet::UDP,
-            destination_port: 53,
-            ..flow
-        };
-        let mut engine = Engine::new();
-        engine.sessions.insert(flow, Session::Tcp(tcp));
-        engine.sessions.insert(
-            blocked_flow,
-            Session::BlockedUdp {
-                last_activity: Instant::now(),
-            },
-        );
+    fn rewrites_blocked_dns_and_drops_malformed_dns() {
+        let dns = [
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0,
+            1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+        ];
+        let dns_flow = flow(packet::UDP, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
         let mut callbacks = TestCallbacks {
-            deny_all: true,
+            block_domains: true,
             ..TestCallbacks::default()
         };
-        engine.recheck_allowed(tun.as_raw_fd(), &mut callbacks);
+        let replacement = Engine::rewrite_dns_response(3, dns_flow, &dns, 42, &mut callbacks)
+            .expect("valid DNS")
+            .expect("blocked DNS response");
+        assert_eq!(replacement.len(), 33);
+        assert_eq!(&replacement[6..12], &[0; 6]);
+        assert_eq!(callbacks.blocked_dns.len(), 1);
+        assert!(callbacks.resolved_records.is_empty());
 
-        assert!(engine.sessions.get_mut(blocked_flow).is_none());
-        assert!(matches!(
-            engine.sessions.get_mut(flow),
-            Some(Session::Tcp(TcpSession {
-                state: TcpState::Closing,
-                ..
-            }))
-        ));
-        let mut reply = [0_u8; MTU];
-        let length = peer.read(&mut reply).expect("RST packet");
-        let Packet {
-            transport: Transport::Tcp(header),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed RST")
-        else {
-            panic!("expected TCP RST");
-        };
-        assert!(header.flags.rst && !header.flags.ack);
-        assert_eq!(callbacks.allowed_packets.len(), 1);
+        let malformed = &dns[..dns.len() - 1];
+        assert!(Engine::rewrite_dns_response(3, dns_flow, malformed, 42, &mut callbacks).is_err());
     }
 
     #[test]
-    fn resets_packets_for_lingering_closed_tcp_sessions() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 42000,
-            destination_port: port,
+    fn rewrites_tcp_dns_frames_whose_length_changes_and_retains_partial_frames() {
+        let dns = [
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x',
+            b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0,
+            1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+        ];
+        let dns_flow = flow(packet::TCP, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let mut callbacks = TestCallbacks {
+            block_domains: true,
+            ..TestCallbacks::default()
         };
-        let mut session = TcpSession::open(
-            SocketAddr::new(flow.destination, port),
-            |_| Ok(()),
-            42,
-            200,
-            101,
-            1460,
-            0,
-            u16::MAX.into(),
-            0,
-            None,
-        )
-        .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
-        session.state = TcpState::Closed;
-        let mut engine = Engine::new();
-        engine.sessions.insert(flow, Session::Tcp(session));
-        engine.handle_packet(
-            tun.as_raw_fd(),
-            Packet {
-                flow,
-                transport: Transport::Tcp(TcpHeader {
-                    sequence: 101,
-                    acknowledgement: 200,
-                    window: u16::MAX,
-                    flags: TcpFlags {
-                        ack: true,
-                        ..TcpFlags::default()
-                    },
-                    payload: &[],
-                    mss: None,
-                    window_scale: None,
-                }),
-            },
-            &mut TestCallbacks::default(),
-        );
-        let mut reply = [0_u8; MTU];
-        let length = peer.read(&mut reply).expect("RST packet");
-        let Packet {
-            transport: Transport::Tcp(header),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed RST")
-        else {
-            panic!("expected TCP RST");
-        };
-        assert!(header.flags.rst && !header.flags.ack);
-        assert_eq!((header.sequence, header.acknowledgement), (200, 101));
+        let mut frames = Vec::new();
+        frames.extend_from_slice(&(dns.len() as u16).to_be_bytes());
+        frames.extend_from_slice(&dns);
+        frames.extend_from_slice(&[0, 5, 1, 2]);
+        let output = rewrite_dns_tcp_frames(&mut frames, 3, dns_flow, 42, &mut callbacks);
+        assert_eq!(output.len(), 2 + 33);
+        assert_eq!(&output[..2], &33_u16.to_be_bytes());
+        assert_eq!(frames, [0, 5, 1, 2]);
     }
 
     #[test]
-    fn resets_future_tcp_acknowledgements() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 42000,
-            destination_port: port,
+    fn zero_window_probe_uses_previous_local_sequence_and_normal_remote_ack() {
+        let mut fixture = open_tcp_fixture();
+        let _server = accept_server(&fixture);
+        let Some(Session::Tcp(session)) = fixture.engine.sessions.get_mut(fixture.flow) else {
+            panic!("missing TCP session");
         };
-        let mut session = TcpSession::open(
-            SocketAddr::new(flow.destination, port),
-            |_| Ok(()),
-            42,
-            200,
-            101,
-            1460,
-            0,
-            u16::MAX.into(),
-            0,
-            None,
-        )
-        .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
-        session.state = TcpState::Established;
-        let mut engine = Engine::new();
-        engine.sessions.insert(flow, Session::Tcp(session));
-        engine.handle_packet(
-            tun.as_raw_fd(),
-            Packet {
-                flow,
-                transport: Transport::Tcp(TcpHeader {
-                    sequence: 101,
-                    acknowledgement: 201,
-                    window: u16::MAX,
-                    flags: TcpFlags {
-                        ack: true,
-                        ..TcpFlags::default()
-                    },
-                    payload: &[],
-                    mss: None,
-                    window_scale: None,
-                }),
-            },
-            &mut TestCallbacks::default(),
-        );
-        let mut reply = [0_u8; MTU];
-        let length = peer.read(&mut reply).expect("RST packet");
-        let Packet {
-            transport: Transport::Tcp(header),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed RST")
-        else {
-            panic!("expected TCP RST");
-        };
-        assert!(header.flags.rst && !header.flags.ack);
-        assert!(matches!(
-            engine.sessions.get_mut(flow),
-            Some(Session::Tcp(TcpSession {
-                state: TcpState::Closing,
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn probes_a_zero_tcp_send_window_like_c() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 42000,
-            destination_port: port,
-        };
-        let mut session = TcpSession::open(
-            SocketAddr::new(flow.destination, port),
-            |_| Ok(()),
-            42,
-            200,
-            100,
-            1460,
-            0,
-            0,
-            0,
-            None,
-        )
-        .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
-        session.state = TcpState::Established;
-        session.acknowledged = 200;
+        session.acknowledged = session.local_sequence;
         session.send_window = 0;
-        let mut engine = Engine::new();
-        engine.sessions.insert(flow, Session::Tcp(session));
-        engine.drain_sockets(tun.as_raw_fd(), &mut TestCallbacks::default());
-
-        let mut reply = [0_u8; MTU];
-        let length = peer.read(&mut reply).expect("keep-alive probe");
-        let Packet {
-            transport: Transport::Tcp(header),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed probe")
-        else {
+        fixture
+            .engine
+            .drain_sockets(fixture.tun.as_raw_fd(), &mut fixture.callbacks);
+        let bytes = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader {
+                    flags: TcpFlags { ack: true, fin: false, .. },
+                    payload,
+                    ..
+                }) if payload.is_empty()
+            )
+        });
+        let packet = packet::parse(&bytes).expect("probe packet");
+        let Transport::Tcp(header) = packet.transport else {
             panic!("expected TCP probe");
         };
-        assert!(header.flags.ack);
-        assert_eq!(header.sequence, 200);
-        assert_eq!(header.acknowledgement, 99);
+        assert_eq!(header.sequence, fixture.local_sequence.wrapping_sub(1));
+        assert_eq!(header.acknowledgement, fixture.client_sequence);
     }
 
     #[test]
-    fn proxies_a_tcp_handshake_and_downstream_data_to_the_tunnel() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
-        peer.set_nonblocking(true).expect("nonblocking peer");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 12345,
-            destination_port: port,
-        };
-        let syn = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 100,
-                acknowledgement: 0,
-                window: u16::MAX,
-                flags: TcpFlags {
-                    syn: true,
-                    ..TcpFlags::default()
-                },
-                payload: &[],
-                mss: Some(1460),
-                window_scale: Some(0),
-            }),
-        };
-        let mut engine = Engine::new();
-        let mut callbacks = TestCallbacks::default();
-        engine.handle_packet(tun.as_raw_fd(), syn, &mut callbacks);
-
-        let mut reply = [0_u8; MTU];
-        let syn_ack = loop {
-            engine.drain_sockets(tun.as_raw_fd(), &mut callbacks);
-            match peer.read(&mut reply) {
-                Ok(length) => break packet::parse(&reply[..length]).expect("SYN/ACK packet"),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("tunnel read failed: {error}"),
-            }
-        };
-        let Transport::Tcp(syn_ack_header) = syn_ack.transport else {
-            panic!("expected TCP SYN/ACK");
-        };
-        assert!(syn_ack_header.flags.syn && syn_ack_header.flags.ack);
-
-        let ack = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 101,
-                acknowledgement: syn_ack_header.sequence.wrapping_add(1),
-                window: u16::MAX,
-                flags: TcpFlags {
-                    ack: true,
-                    ..TcpFlags::default()
-                },
-                payload: &[],
-                mss: None,
-                window_scale: None,
-            }),
-        };
-        engine.handle_packet(tun.as_raw_fd(), ack, &mut callbacks);
-        let mut server = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("accept failed: {error}"),
-            }
-        };
-        let client_data = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 101,
-                acknowledgement: syn_ack_header.sequence.wrapping_add(1),
-                window: u16::MAX,
-                flags: TcpFlags {
+    fn downstream_bytes_are_sent_before_fin_and_half_close_completes() {
+        let mut fixture = open_tcp_fixture();
+        let mut server = accept_server(&fixture);
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                fixture.flow,
+                fixture.client_sequence,
+                fixture.local_sequence,
+                TcpFlags {
                     ack: true,
                     psh: true,
                     ..TcpFlags::default()
                 },
-                payload: b"in",
-                mss: None,
-                window_scale: None,
-            }),
-        };
-        engine.handle_packet(tun.as_raw_fd(), client_data, &mut callbacks);
+                b"in",
+            ),
+            &mut fixture.callbacks,
+        );
         let mut upstream = [0_u8; 2];
-        loop {
-            engine.drain_sockets(tun.as_raw_fd(), &mut callbacks);
+        for _ in 0..2_000 {
+            fixture
+                .engine
+                .drain_sockets(fixture.tun.as_raw_fd(), &mut fixture.callbacks);
             match server.read_exact(&mut upstream) {
                 Ok(()) => break,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
@@ -2166,79 +2037,162 @@ mod tests {
             }
         }
         assert_eq!(&upstream, b"in");
-        let acknowledgement = loop {
-            match peer.read(&mut reply) {
-                Ok(length) => {
-                    break packet::parse(&reply[..length]).expect("acknowledgement packet");
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("tunnel read failed: {error}"),
-            }
-        };
-        let Transport::Tcp(acknowledgement_header) = acknowledgement.transport else {
-            panic!("expected TCP acknowledgement");
-        };
-        assert!(acknowledgement_header.flags.ack);
-        assert_eq!(acknowledgement_header.acknowledgement, 103);
-        server.write_all(b"ok").expect("server write");
+        fixture.client_sequence = fixture.client_sequence.wrapping_add(2);
+        let _ = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader {
+                    acknowledgement: 103,
+                    ..
+                })
+            )
+        });
 
-        let downstream = loop {
-            engine.drain_sockets(tun.as_raw_fd(), &mut callbacks);
-            match peer.read(&mut reply) {
-                Ok(length) => break packet::parse(&reply[..length]).expect("downstream packet"),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("tunnel read failed: {error}"),
-            }
+        server.write_all(b"ok").expect("server write");
+        let downstream = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader { payload, .. }) if payload == b"ok"
+            )
+        });
+        let downstream = packet::parse(&downstream).expect("downstream packet");
+        let Transport::Tcp(downstream_header) = downstream.transport else {
+            panic!("expected downstream TCP");
         };
-        let Transport::Tcp(header) = downstream.transport else {
-            panic!("expected TCP data packet");
-        };
-        assert_eq!(header.payload, b"ok");
-        assert!(header.flags.ack && header.flags.psh);
+        assert_eq!(downstream_header.payload, b"ok");
         drop(server);
-        let fin = loop {
-            engine.drain_sockets(tun.as_raw_fd(), &mut callbacks);
-            match peer.read(&mut reply) {
-                Ok(length) => break packet::parse(&reply[..length]).expect("FIN packet"),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("tunnel read failed: {error}"),
-            }
-        };
+        let fin = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader {
+                    flags: TcpFlags {
+                        fin: true,
+                        ack: true,
+                        ..
+                    },
+                    ..
+                })
+            )
+        });
+        let fin = packet::parse(&fin).expect("FIN packet");
         let Transport::Tcp(fin_header) = fin.transport else {
             panic!("expected TCP FIN");
         };
-        assert!(fin_header.flags.fin && fin_header.flags.ack);
-        let client_fin = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 103,
-                acknowledgement: fin_header.sequence.wrapping_add(1),
-                window: u16::MAX,
-                flags: TcpFlags {
+        assert_eq!(fin_header.sequence, downstream_header.sequence + 2);
+
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                fixture.flow,
+                fixture.client_sequence,
+                fin_header.sequence.wrapping_add(1),
+                TcpFlags {
                     ack: true,
                     fin: true,
                     ..TcpFlags::default()
                 },
-                payload: &[],
-                mss: None,
-                window_scale: None,
-            }),
-        };
-        engine.handle_packet(tun.as_raw_fd(), client_fin, &mut callbacks);
-        let length = peer.read(&mut reply).expect("final ACK");
-        let Packet {
-            transport: Transport::Tcp(final_ack),
-            ..
-        } = packet::parse(&reply[..length]).expect("parsed final ACK")
-        else {
-            panic!("expected TCP final ACK");
+                &[],
+            ),
+            &mut fixture.callbacks,
+        );
+        let mut reply = [0_u8; MTU];
+        let length = fixture.peer.read(&mut reply).expect("final ACK");
+        let packet = packet::parse(&reply[..length]).expect("final ACK packet");
+        let Transport::Tcp(final_ack) = packet.transport else {
+            panic!("expected final ACK");
         };
         assert!(final_ack.flags.ack && !final_ack.flags.fin);
-        assert_eq!(final_ack.acknowledgement, 104);
+        assert_eq!(final_ack.acknowledgement, fixture.client_sequence + 1);
     }
 
     #[test]
-    fn negotiates_socks5_before_exposing_the_tunnel_syn_ack() {
+    fn tls_sni_is_evaluated_on_reassembled_split_segments() {
+        let mut fixture = open_tcp_fixture();
+        let mut server = accept_server(&fixture);
+        fixture.callbacks.block_domains = true;
+        let hello = tls_hello(b"ExAmPle.com");
+        let split = 17;
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                fixture.flow,
+                fixture.client_sequence + split as u32,
+                fixture.local_sequence,
+                TcpFlags {
+                    ack: true,
+                    psh: true,
+                    ..TcpFlags::default()
+                },
+                &hello[split..],
+            ),
+            &mut fixture.callbacks,
+        );
+        assert!(fixture.callbacks.resolved_records.is_empty());
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                fixture.flow,
+                fixture.client_sequence,
+                fixture.local_sequence,
+                TcpFlags {
+                    ack: true,
+                    psh: true,
+                    ..TcpFlags::default()
+                },
+                &hello[..split],
+            ),
+            &mut fixture.callbacks,
+        );
+        assert_eq!(fixture.callbacks.resolved_records.len(), 1);
+        assert_eq!(
+            fixture.callbacks.resolved_records[0].question.as_str(),
+            "example.com"
+        );
+        assert!(matches!(
+            fixture.engine.sessions.get_mut(fixture.flow),
+            Some(Session::Tcp(TcpSession {
+                state: TcpState::Closing,
+                ..
+            }))
+        ));
+        let mut peek = [0_u8; 1];
+        assert!(matches!(
+            server.read(&mut peek),
+            Err(error) if error.kind() == ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn resets_a_tcp_packet_for_an_unknown_session() {
+        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
+        let unknown = flow(packet::TCP, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443);
+        let mut engine = Engine::new();
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            tcp_packet(
+                unknown,
+                123,
+                456,
+                TcpFlags {
+                    ack: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut TestCallbacks::default(),
+        );
+        let mut reply = [0_u8; MTU];
+        let length = peer.read(&mut reply).expect("RST packet");
+        let packet = packet::parse(&reply[..length]).expect("parsed RST");
+        let Transport::Tcp(header) = packet.transport else {
+            panic!("expected TCP RST");
+        };
+        assert!(header.flags.rst && !header.flags.ack);
+        assert_eq!(header.sequence, 456);
+    }
+
+    #[test]
+    fn negotiates_socks5_and_preserves_trailing_payload() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("SOCKS listener");
         let endpoint = listener.local_addr().expect("SOCKS address");
         let (request_tx, request_rx) = mpsc::channel();
@@ -2252,60 +2206,231 @@ mod tests {
             stream.read_exact(&mut connect).expect("SOCKS connect");
             request_tx.send(connect).expect("send connect request");
             stream
-                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0, b'x', b'y'])
                 .expect("SOCKS success response");
+            thread::sleep(std::time::Duration::from_millis(200));
         });
-        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
+        let (tun, peer) = UnixStream::pair().expect("tunnel pair");
         peer.set_nonblocking(true).expect("nonblocking peer");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            destination: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
-            source_port: 32100,
-            destination_port: 443,
+        let socks_flow = flow(packet::TCP, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 443);
+        let mut fixture = TcpFixture {
+            engine: Engine::new(),
+            callbacks: TestCallbacks::default(),
+            tun,
+            peer,
+            listener: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("unused listener"),
+            flow: socks_flow,
+            client_sequence: 501,
+            local_sequence: 0,
         };
-        let syn = Packet {
-            flow,
-            transport: Transport::Tcp(TcpHeader {
-                sequence: 500,
-                acknowledgement: 0,
-                window: u16::MAX,
-                flags: TcpFlags {
-                    syn: true,
-                    ..TcpFlags::default()
-                },
-                payload: &[],
-                mss: Some(1460),
-                window_scale: Some(0),
-            }),
-        };
-        let mut engine = Engine::new();
-        engine.configure_socks5(Some(Socks5Config {
+        fixture.engine.configure_socks5(Some(Socks5Config {
             endpoint,
             username: String::new(),
             password: String::new(),
         }));
-        let mut callbacks = TestCallbacks::default();
-        engine.handle_packet(tun.as_raw_fd(), syn, &mut callbacks);
-
-        let mut reply = [0_u8; MTU];
-        let packet = loop {
-            engine.drain_sockets(tun.as_raw_fd(), &mut callbacks);
-            match peer.read(&mut reply) {
-                Ok(length) => break packet::parse(&reply[..length]).expect("SYN/ACK packet"),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => thread::yield_now(),
-                Err(error) => panic!("tunnel read failed: {error}"),
-            }
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                socks_flow,
+                500,
+                0,
+                TcpFlags {
+                    syn: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut fixture.callbacks,
+        );
+        let syn_ack = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader {
+                    flags: TcpFlags {
+                        syn: true,
+                        ack: true,
+                        ..
+                    },
+                    ..
+                })
+            )
+        });
+        let syn_ack = packet::parse(&syn_ack).expect("SOCKS SYN/ACK");
+        let Transport::Tcp(syn_ack_header) = syn_ack.transport else {
+            panic!("expected SOCKS TCP SYN/ACK");
         };
-        let Transport::Tcp(header) = packet.transport else {
-            panic!("expected TCP SYN/ACK");
-        };
-        assert!(header.flags.syn && header.flags.ack);
+        fixture.local_sequence = syn_ack_header.sequence.wrapping_add(1);
+        fixture.engine.handle_packet(
+            fixture.tun.as_raw_fd(),
+            tcp_packet(
+                socks_flow,
+                fixture.client_sequence,
+                fixture.local_sequence,
+                TcpFlags {
+                    ack: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut fixture.callbacks,
+        );
+        let trailing = read_tunnel(&mut fixture, |packet| {
+            matches!(
+                packet.transport,
+                Transport::Tcp(TcpHeader { payload, .. }) if payload == b"xy"
+            )
+        });
+        assert!(packet::parse(&trailing).is_ok());
         assert_eq!(
             request_rx.recv().expect("SOCKS connect request"),
             [5, 1, 0, 1, 203, 0, 113, 7, 1, 187]
         );
         server.join().expect("SOCKS server");
+    }
+
+    #[test]
+    fn validates_socks5_connect_reply_address_forms() {
+        assert!(socks_connect_reply(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+        assert!(socks_connect_reply(&[
+            5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80
+        ]));
+        assert!(socks_connect_reply(&[
+            5, 0, 0, 3, 3, b'f', b'o', b'o', 0, 80
+        ]));
+        assert!(!socks_connect_reply(&[5, 5, 0, 1, 127, 0, 0, 1, 0, 80]));
+        assert_eq!(
+            socks_connect_reply_length(&[5, 0, 0, 1]).expect("partial reply"),
+            None
+        );
+    }
+
+    #[test]
+    fn uses_the_original_socket_datagram_limits() {
+        assert_eq!(socket_datagram_limit(Version::V4), 65_507);
+        assert_eq!(socket_datagram_limit(Version::V6), 65_487);
+    }
+
+    #[test]
+    fn clears_sessions_and_statistics_after_a_run_exit() {
+        let (tun, peer) = UnixStream::pair().expect("tunnel pair");
+        let udp_flow = flow(packet::UDP, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 123);
+        let mut engine = Engine::new();
+        let mut callbacks = TestCallbacks::default();
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            Packet {
+                flow: udp_flow,
+                transport: Transport::Udp {
+                    payload: &[1, 2, 3],
+                },
+            },
+            &mut callbacks,
+        );
+        assert_eq!(engine.statistics().udp, 1);
+        drop(peer);
+        let wake = platform::WakePipe::new().expect("wake pipe");
+        let stopping = AtomicBool::new(false);
+        let clear = AtomicBool::new(false);
+        let stats = std::array::from_fn(|_| AtomicI32::new(0));
+        engine.run(
+            tun.as_raw_fd(),
+            wake.reader(),
+            &stopping,
+            &clear,
+            &stats,
+            &mut callbacks,
+            &mut |_| {},
+        );
+        assert!(engine.sessions.get_mut(udp_flow).is_none());
+        assert_eq!(engine.statistics().udp, 0);
+        assert_eq!(stats[1].load(Ordering::Acquire), 0);
+        assert_eq!(callbacks.exits.len(), 1);
+    }
+
+    #[test]
+    fn clear_resets_tunnel_and_fragment_state() {
+        let mut engine = Engine::new();
+        let mut fragment = vec![0_u8; 28];
+        fragment[0] = 0x45;
+        fragment[2..4].copy_from_slice(&28_u16.to_be_bytes());
+        fragment[4..6].copy_from_slice(&7_u16.to_be_bytes());
+        fragment[6..8].copy_from_slice(&0x2000_u16.to_be_bytes());
+        fragment[8] = 64;
+        fragment[9] = packet::UDP;
+        fragment[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        fragment[16..20].copy_from_slice(&[192, 0, 2, 2]);
+        assert!(engine.fragments.push(&fragment).is_none());
+        assert!(!engine.fragments.is_empty());
+        engine.tun_pending.push_back(vec![1, 2, 3]);
+        engine.tun_pending_bytes = 3;
+        engine.tun_write_error = Some("sustained overflow".to_owned());
+
+        engine.clear();
+
+        assert!(engine.fragments.is_empty());
+        assert!(engine.tun_pending.is_empty());
+        assert_eq!(engine.tun_pending_bytes, 0);
+        assert!(engine.tun_write_error.is_none());
+    }
+
+    #[test]
+    fn resets_future_tcp_acknowledgements() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let (tun, mut peer) = UnixStream::pair().expect("tunnel pair");
+        let tcp_flow = flow(packet::TCP, IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let mut session = TcpSession::open(
+            SocketAddr::new(tcp_flow.destination, port),
+            |_| Ok(()),
+            42,
+            200,
+            101,
+            1460,
+            0,
+            u16::MAX.into(),
+            0,
+            None,
+        )
+        .expect("TCP session");
+        let _server = listener.accept().expect("TCP accept");
+        session.state = TcpState::Established;
+        let mut engine = Engine::new();
+        engine.sessions.insert(tcp_flow, Session::Tcp(session));
+        engine.handle_packet(
+            tun.as_raw_fd(),
+            tcp_packet(
+                tcp_flow,
+                101,
+                201,
+                TcpFlags {
+                    ack: true,
+                    ..TcpFlags::default()
+                },
+                &[],
+            ),
+            &mut TestCallbacks::default(),
+        );
+        let mut reply = [0_u8; MTU];
+        let length = peer.read(&mut reply).expect("RST packet");
+        let packet = packet::parse(&reply[..length]).expect("parsed RST");
+        let Transport::Tcp(header) = packet.transport else {
+            panic!("expected TCP RST");
+        };
+        assert!(header.flags.rst && !header.flags.ack);
+        assert!(matches!(
+            engine.sessions.get_mut(tcp_flow),
+            Some(Session::Tcp(TcpSession {
+                state: TcpState::Closing,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn orders_wrapping_tcp_sequences_like_rfc_1982() {
+        assert_eq!(sequence_order(10, 10), SequenceOrdering::Equal);
+        assert_eq!(sequence_order(10, 11), SequenceOrdering::Less);
+        assert_eq!(sequence_order(u32::MAX, 0), SequenceOrdering::Less);
+        assert_eq!(sequence_order(0, u32::MAX), SequenceOrdering::Greater);
     }
 }

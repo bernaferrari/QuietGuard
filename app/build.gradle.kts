@@ -31,11 +31,12 @@ val rustSources = fileTree(rustDirectory) {
     include("Cargo.toml", "Cargo.lock", "build.rs", "uniffi.toml", "src/**")
 }
 data class AndroidRustTarget(val cargoTarget: String, val clangTarget: String)
+val androidClangVersion = 33
 val androidRustTargets = mapOf(
-    "armeabi-v7a" to AndroidRustTarget("armv7-linux-androideabi", "armv7a-linux-androideabi"),
-    "arm64-v8a" to AndroidRustTarget("aarch64-linux-android", "aarch64-linux-android"),
-    "x86" to AndroidRustTarget("i686-linux-android", "i686-linux-android"),
-    "x86_64" to AndroidRustTarget("x86_64-linux-android", "x86_64-linux-android"),
+    "armeabi-v7a" to AndroidRustTarget("armv7-linux-androideabi", "armv7a-linux-androideabi$androidClangVersion"),
+    "arm64-v8a" to AndroidRustTarget("aarch64-linux-android", "aarch64-linux-android$androidClangVersion"),
+    "x86" to AndroidRustTarget("i686-linux-android", "i686-linux-android$androidClangVersion"),
+    "x86_64" to AndroidRustTarget("x86_64-linux-android", "x86_64-linux-android$androidClangVersion"),
 )
 // CI uses -Pquietguard.abis=arm64-v8a to skip unused NDK/Cargo targets.
 val selectedAndroidAbis: List<String> = run {
@@ -103,20 +104,15 @@ android {
     defaultConfig {
         applicationId = "com.bernaferrari.quietguard"
         versionName = "1.0.1"
-        minSdk = 26
+        minSdk = androidClangVersion
         targetSdk = 36
-        versionCode = 2
+        versionCode = 4
 
         ndkVersion = androidNdkVersion
         ndk {
             abiFilters += selectedAndroidAbis
         }
 
-        packaging {
-            jniLibs {
-                useLegacyPackaging = true
-            }
-        }
     }
 
     signingConfigs {
@@ -141,7 +137,6 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = true
-            proguardFiles(file("proguard-rules.pro"))
             if (hasKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -162,7 +157,6 @@ android {
             if (hasKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            proguardFiles(file("proguard-rules.pro"))
             buildConfigField("boolean", "PLAY_STORE_RELEASE", "true")
             buildConfigField("String", "HOSTS_FILE_URI", "\"\"")
             buildConfigField("String", "GITHUB_LATEST_API", "\"\"")
@@ -244,15 +238,26 @@ val buildRustLibraries = selectedAndroidAbis.map { abi ->
         inputs.files(rustSources)
         outputs.file(library)
         environment("CARGO_TARGET_DIR", androidRustTargetDirectory.get().asFile)
-        doFirst {
-            environment(
-                "CARGO_TARGET_${target.cargoTarget.uppercase().replace('-', '_')}_LINKER",
-                androidNdkToolchain.get().resolve("bin/${target.clangTarget}26-clang"),
-            )
-        }
         commandLine("cargo", "build", "--quiet", "--release", "--target", target.cargoTarget)
     }
 }
+val rustBuildTaskDetails = buildRustLibraries.mapIndexed { index, taskProvider ->
+    val abi = selectedAndroidAbis[index]
+    Triple(taskProvider, abi, androidRustTargets.getValue(abi))
+}
+gradle.taskGraph.whenReady {
+    val requestedPaths = allTasks.mapTo(HashSet()) { it.path }
+    rustBuildTaskDetails.forEach { (taskProvider, _, target) ->
+        val task = taskProvider.get()
+        if (task.path in requestedPaths) {
+            task.environment(
+                "CARGO_TARGET_${target.cargoTarget.uppercase().replace('-', '_')}_LINKER",
+                androidNdkToolchain.get().resolve("bin/${target.clangTarget}-clang").absolutePath,
+            )
+        }
+    }
+}
+
 val packageRustJni by tasks.registering(Sync::class) {
     dependsOn(buildRustLibraries)
     into(rustJniDirectory)
@@ -280,4 +285,5 @@ dependencies {
     ksp(libs.androidx.appfunctions.compiler)
 
     debugImplementation(libs.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

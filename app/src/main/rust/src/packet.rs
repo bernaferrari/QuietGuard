@@ -429,6 +429,7 @@ pub(crate) fn udp_packet(flow: Flow, payload: &[u8]) -> Vec<u8> {
     result.extend_from_slice(&[0, 0]);
     result.extend_from_slice(payload);
     let checksum = transport_checksum(flow, UDP, &result[start..]);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
     result[start + 6..start + 8].copy_from_slice(&checksum.to_be_bytes());
     result
 }

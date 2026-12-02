@@ -2,7 +2,7 @@
 //! so every session and queued byte buffer has one clear owner.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::{IpAddr, Shutdown, SocketAddr},
     os::fd::AsRawFd,
@@ -50,15 +50,10 @@ impl SessionTable {
                 match session {
                     Session::Icmp(icmp) if !icmp.stop => stats.icmp += 1,
                     Session::Udp(_) => stats.udp += 1,
-                    Session::Tcp(tcp)
-                        if !matches!(tcp.state, TcpState::Closing | TcpState::Closed) =>
-                    {
+                    Session::Tcp(tcp) if !matches!(tcp.state, TcpState::Closing) => {
                         stats.tcp += 1;
                     }
-                    Session::Icmp(_)
-                    | Session::BlockedUdp { .. }
-                    | Session::ClosedUdp { .. }
-                    | Session::Tcp(_) => {}
+                    Session::Icmp(_) | Session::Tcp(_) => {}
                 }
                 stats
             })
@@ -73,16 +68,14 @@ impl SessionTable {
     pub(crate) fn remove(&mut self, flow: Flow) -> Option<Session> {
         self.sessions.remove(&SessionKey(flow))
     }
-    pub(crate) fn rekey(&mut self, from: Flow, to: Flow) {
-        if let Some(session) = self.sessions.remove(&SessionKey(from)) {
-            self.sessions.insert(SessionKey(to), session);
-        }
-    }
     pub(crate) fn clear(&mut self) {
         self.sessions.clear();
     }
     pub(crate) fn flows(&self) -> Vec<Flow> {
         self.sessions.keys().map(|key| key.0).collect()
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Flow, &Session)> {
+        self.sessions.iter().map(|(key, session)| (&key.0, session))
     }
     pub(crate) fn active_icmp_flow(&self, incoming: Flow) -> Option<Flow> {
         self.sessions.iter().find_map(|(key, session)| {
@@ -96,26 +89,17 @@ impl SessionTable {
             .filter(|session| match session {
                 Session::Icmp(icmp) => !icmp.stop,
                 Session::Udp(_) => true,
-                Session::BlockedUdp { .. } | Session::ClosedUdp { .. } => false,
-                Session::Tcp(tcp) => !matches!(tcp.state, TcpState::Closing | TcpState::Closed),
+                Session::Tcp(tcp) => !matches!(tcp.state, TcpState::Closing),
             })
             .count()
     }
 
-    /// Advance sessions through the same timeout states as C rather than
-    /// dropping active sockets immediately.  TCP closes linger for five
-    /// minutes; UDP closed/blocked flows linger for one minute.
-    pub(crate) fn advance_timeouts(&mut self, maximum_sessions: usize) -> TimeoutActions {
+    pub(crate) fn advance_timeouts(&mut self) -> TimeoutActions {
         let now = Instant::now();
-        let sessions = self.active_len();
         let expired: Vec<_> = self
             .sessions
             .iter()
-            .filter_map(|(key, session)| {
-                session
-                    .expired(now, sessions, maximum_sessions)
-                    .then_some(*key)
-            })
+            .filter_map(|(key, session)| session.expired(now).then_some(*key))
             .collect();
         let mut actions = TimeoutActions::default();
         for key in expired {
@@ -123,11 +107,9 @@ impl SessionTable {
                 continue;
             };
             match session {
-                Session::Icmp(_) | Session::BlockedUdp { .. } | Session::ClosedUdp { .. } => {}
+                Session::Icmp(_) => {}
                 Session::Udp(udp) => {
                     let usage = udp.usage();
-                    self.sessions
-                        .insert(key, Session::ClosedUdp { last_activity: now });
                     if usage.sent != 0 || usage.received != 0 {
                         actions.usages.push((key.0, usage));
                     }
@@ -155,42 +137,36 @@ impl SessionTable {
     }
 
     pub(crate) fn finish_closing(&mut self) -> Vec<(Flow, Usage)> {
-        let now = Instant::now();
-        self.sessions
-            .iter_mut()
+        let keys: Vec<_> = self
+            .sessions
+            .iter()
             .filter_map(|(key, session)| match session {
-                Session::Tcp(tcp) if tcp.state == TcpState::Closing => {
-                    let _ = tcp.socket.shutdown(Shutdown::Both);
-                    tcp.state = TcpState::Closed;
-                    tcp.last_activity = now;
-                    let usage = Usage {
-                        uid: tcp.uid,
-                        sent: std::mem::take(&mut tcp.sent),
-                        received: std::mem::take(&mut tcp.received),
-                    };
-                    (usage.sent != 0 || usage.received != 0).then_some((key.0, usage))
-                }
+                Session::Tcp(tcp) if matches!(tcp.state, TcpState::Closing) => Some(*key),
                 _ => None,
             })
-            .collect()
+            .collect();
+        let mut usages = Vec::new();
+        for key in keys {
+            let Some(Session::Tcp(tcp)) = self.sessions.remove(&key) else {
+                continue;
+            };
+            let _ = tcp.socket.shutdown(Shutdown::Both);
+            let usage = tcp.usage();
+            if usage.sent != 0 || usage.received != 0 {
+                usages.push((key.0, usage));
+            }
+        }
+        usages
     }
 
-    /// Drop the UDP socket but retain the flow key through `UDP_KEEP_TIMEOUT`,
-    /// matching the C `UDP_CLOSED` state and absorbing retransmissions.
     pub(crate) fn finish_udp(&mut self, flow: Flow) -> Option<Usage> {
-        let session = self.sessions.remove(&SessionKey(flow))?;
-        let Session::Udp(udp) = session else {
-            self.sessions.insert(SessionKey(flow), session);
-            return None;
-        };
-        let usage = udp.usage();
-        self.sessions.insert(
-            SessionKey(flow),
-            Session::ClosedUdp {
-                last_activity: Instant::now(),
-            },
-        );
-        Some(usage)
+        match self.sessions.remove(&SessionKey(flow))? {
+            Session::Udp(udp) => Some(udp.usage()),
+            session => {
+                self.sessions.insert(SessionKey(flow), session);
+                None
+            }
+        }
     }
 
     pub(crate) fn udp_sessions_mut(&mut self) -> impl Iterator<Item = (&Flow, &mut UdpSession)> {
@@ -225,52 +201,32 @@ impl SessionTable {
 pub(crate) enum Session {
     Icmp(IcmpSession),
     Udp(UdpSession),
-    BlockedUdp { last_activity: Instant },
-    ClosedUdp { last_activity: Instant },
     Tcp(TcpSession),
 }
 
 impl Session {
-    fn expired(&self, now: Instant, sessions: usize, maximum_sessions: usize) -> bool {
+    fn expired(&self, now: Instant) -> bool {
         let (last_activity, timeout) = match self {
             Self::Icmp(session) if session.stop => (session.last_activity, Duration::ZERO),
-            Self::Icmp(session) => (
-                session.last_activity,
-                scaled_timeout(5, sessions, maximum_sessions),
-            ),
+            Self::Icmp(session) => (session.last_activity, Duration::from_secs(5)),
             Self::Udp(session) => (
                 session.last_activity,
-                scaled_timeout(
-                    if session.destination_port == 53 {
-                        15
-                    } else {
-                        300
-                    },
-                    sessions,
-                    maximum_sessions,
-                ),
+                Duration::from_secs(if session.destination_port == 53 {
+                    15
+                } else {
+                    300
+                }),
             ),
-            Self::BlockedUdp { last_activity, .. } | Self::ClosedUdp { last_activity } => {
-                (*last_activity, Duration::from_mins(1))
-            }
-            Self::Tcp(session) if session.state == TcpState::Closed => {
-                (session.last_activity, Duration::from_mins(5))
+            Self::Tcp(session) if matches!(session.state, TcpState::Closing) => {
+                return false;
             }
             Self::Tcp(session) => (
                 session.last_activity,
-                scaled_timeout(session.timeout_seconds(), sessions, maximum_sessions),
+                Duration::from_secs(session.timeout_seconds()),
             ),
         };
         now.duration_since(last_activity) > timeout
     }
-}
-
-fn scaled_timeout(seconds: u64, sessions: usize, maximum_sessions: usize) -> Duration {
-    let maximum = maximum_sessions.max(1);
-    // Preserve C's integer operation order: `100 - sessions * 100 / max`.
-    // Algebraically equivalent real-number forms round differently here.
-    let scale = 100_usize.saturating_sub(sessions.saturating_mul(100) / maximum);
-    Duration::from_secs(seconds.saturating_mul(scale as u64) / 100)
 }
 
 #[derive(Debug)]
@@ -297,6 +253,7 @@ impl IcmpSession {
             IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(protocol))?;
+        socket.set_nonblocking(true)?;
         protect(socket.as_raw_fd())?;
         Ok(Self {
             socket,
@@ -336,6 +293,7 @@ impl UdpSession {
             SocketAddr::V6(_) => Domain::IPV6,
         };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_nonblocking(true)?;
         protect(socket.as_raw_fd())?;
         if matches!(target, SocketAddr::V4(address) if address.ip().is_broadcast()) {
             let _ = socket.set_broadcast(true);
@@ -391,7 +349,6 @@ pub(crate) enum TcpState {
     CloseWait,
     LastAck,
     Closing,
-    Closed,
 }
 
 #[derive(Debug)]
@@ -400,6 +357,10 @@ pub(crate) struct TcpSession {
     pub(crate) uid: i32,
     pub(crate) local_sequence: u32,
     pub(crate) remote_sequence: u32,
+    /// Next received sequence number not yet written upstream. During TLS
+    /// quarantine this can lag remote_sequence, which may already acknowledge
+    /// bytes safely held in `forward`.
+    pub(crate) forward_sequence: u32,
     pub(crate) mss: u16,
     pub(crate) receive_window: u32,
     pub(crate) receive_scale: u8,
@@ -417,14 +378,13 @@ pub(crate) struct TcpSession {
     pub(crate) socks_pending_offset: usize,
     pub(crate) socks_response: Vec<u8>,
     pub(crate) dns_response: Vec<u8>,
-    pub(crate) tls_client_hello: Vec<u8>,
-    pub(crate) tls_sequence: Option<u32>,
+    pub(crate) pending_downstream: VecDeque<u8>,
+    pub(crate) upstream_eof: bool,
+    pub(crate) downstream_fin_written: bool,
+    pub(crate) remote_fin_shutdown: bool,
     pub(crate) tls_inspected: bool,
     pub(crate) forward: BTreeMap<u32, TcpSegment>,
     pub(crate) pending_fin: Option<u32>,
-    /// C closes the downstream fd as soon as it observes EOF, while retaining
-    /// the TCP state long enough to complete the tunnel handshake.
-    pub(crate) local_socket_closed: bool,
 }
 
 #[derive(Debug)]
@@ -438,6 +398,7 @@ pub(crate) struct TcpSegment {
 pub(crate) struct Socks5Session {
     pub(crate) username: String,
     pub(crate) password: String,
+    pub(crate) target: SocketAddr,
 }
 
 impl TcpSession {
@@ -475,12 +436,13 @@ impl TcpSession {
             uid,
             local_sequence,
             remote_sequence,
+            forward_sequence: remote_sequence,
             mss,
             receive_window: 0,
             receive_scale,
             send_window,
             send_scale,
-            acknowledged: 0,
+            acknowledged: local_sequence,
             unconfirmed: 0,
             last_keep_alive: None,
             state: TcpState::Connecting,
@@ -492,15 +454,24 @@ impl TcpSession {
             socks_pending_offset: 0,
             socks_response: Vec::new(),
             dns_response: Vec::new(),
-            tls_client_hello: Vec::new(),
-            tls_sequence: None,
+            pending_downstream: VecDeque::new(),
+            upstream_eof: false,
+            downstream_fin_written: false,
+            remote_fin_shutdown: false,
             tls_inspected: false,
             forward: BTreeMap::new(),
             pending_fin: None,
-            local_socket_closed: false,
         };
         session.refresh_receive_window();
         Ok(session)
+    }
+
+    pub(crate) fn usage(&self) -> Usage {
+        Usage {
+            uid: self.uid,
+            sent: self.sent,
+            received: self.received,
+        }
     }
 
     fn timeout_seconds(&self) -> u64 {
@@ -514,8 +485,7 @@ impl TcpSession {
             | TcpState::FinWait1
             | TcpState::CloseWait
             | TcpState::LastAck
-            | TcpState::Closing
-            | TcpState::Closed => 20,
+            | TcpState::Closing => 20,
         }
     }
 }
@@ -550,9 +520,17 @@ impl TcpSession {
     /// forwarded data.  Keeping the first received byte for every sequence
     /// number prevents a later conflicting retransmission from rewriting an
     /// in-flight stream, while still accepting either non-overlapping tail.
-    pub(crate) fn queue(&mut self, sequence: u32, payload: &[u8], psh: bool) {
+    pub(crate) fn queue(&mut self, mut sequence: u32, mut payload: &[u8], psh: bool) {
         if payload.is_empty() {
             return;
+        }
+        let leading = self.remote_sequence.wrapping_sub(sequence);
+        if leading != 0 && leading < (1_u32 << 31) {
+            if usize::try_from(leading).unwrap_or(usize::MAX) >= payload.len() {
+                return;
+            }
+            sequence = sequence.wrapping_add(leading);
+            payload = &payload[usize::try_from(leading).unwrap_or(usize::MAX)..];
         }
         // TCP serial arithmetic is only unambiguous within half the sequence
         // space.  The receive window is orders of magnitude smaller, so map
@@ -654,40 +632,65 @@ mod tests {
     use super::*;
     use crate::packet::{self, Version};
 
-    #[test]
-    fn finished_udp_keeps_a_closed_flow_and_reports_its_usage_once() {
-        let flow = Flow {
+    fn flow(protocol: u8, destination_port: u16) -> Flow {
+        Flow {
             version: Version::V4,
-            protocol: packet::UDP,
+            protocol,
             source: IpAddr::V4(Ipv4Addr::new(10, 1, 10, 2)),
             destination: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
             source_port: 40000,
+            destination_port,
+        }
+    }
+
+    fn udp_session(sent: u64, received: u64) -> UdpSession {
+        UdpSession {
+            socket: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("UDP socket"),
+            target: std::net::SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 53)),
             destination_port: 53,
-        };
+            receive_limit: 65_507,
+            uid: 17,
+            last_activity: Instant::now(),
+            sent,
+            received,
+        }
+    }
+
+    fn tcp_session(state: TcpState) -> (TcpSession, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP listener");
+        let target = listener.local_addr().expect("listener address");
+        let mut session = TcpSession::open(
+            target,
+            |_| Ok(()),
+            17,
+            200,
+            100,
+            1460,
+            0,
+            u16::MAX.into(),
+            0,
+            None,
+        )
+        .expect("TCP session");
+        let (server, _) = listener.accept().expect("TCP accept");
+        session.state = state;
+        (session, server)
+    }
+
+    #[test]
+    fn finished_udp_is_removed_reports_usage_once_and_allows_port_reuse() {
+        let flow = flow(packet::UDP, 53);
         let mut sessions = SessionTable::new();
-        sessions.insert(
-            flow,
-            Session::Udp(UdpSession {
-                socket: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("UDP socket"),
-                target: std::net::SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 53)),
-                destination_port: 53,
-                receive_limit: 65_507,
-                uid: 17,
-                last_activity: Instant::now(),
-                sent: 12,
-                received: 34,
-            }),
-        );
+        sessions.insert(flow, Session::Udp(udp_session(12, 34)));
 
         let usage = sessions.finish_udp(flow).expect("active UDP session");
         assert_eq!((usage.uid, usage.sent, usage.received), (17, 12, 34));
-        assert_eq!(sessions.statistics().udp, 0);
-        assert_eq!(sessions.active_len(), 0);
-        assert!(matches!(
-            sessions.get_mut(flow),
-            Some(Session::ClosedUdp { .. })
-        ));
+        assert!(sessions.get_mut(flow).is_none());
         assert!(sessions.finish_udp(flow).is_none());
+        assert_eq!(sessions.active_len(), 0);
+
+        sessions.insert(flow, Session::Udp(udp_session(0, 0)));
+        assert_eq!(sessions.active_len(), 1);
     }
 
     #[test]
@@ -723,58 +726,36 @@ mod tests {
     }
 
     #[test]
-    fn timeout_scaling_preserves_c_integer_rounding_order() {
-        // C calculates `100 - 1 * 100 / 409` as 100, not 99.
-        assert_eq!(scaled_timeout(300, 1, 409), Duration::from_secs(300));
-        assert_eq!(scaled_timeout(300, 409, 409), Duration::ZERO);
+    fn idle_timeouts_remain_nonzero_at_capacity() {
+        let udp_flow = flow(packet::UDP, 53);
+        let mut sessions = SessionTable::new();
+        sessions.insert(udp_flow, Session::Udp(udp_session(0, 0)));
+        assert_eq!(sessions.active_len(), 1);
+        assert!(sessions.advance_timeouts().usages.is_empty());
+        assert!(sessions.get_mut(udp_flow).is_some());
+
+        let old_flow = flow(packet::UDP, 123);
+        let mut old = udp_session(1, 1);
+        old.destination_port = 123;
+        old.last_activity = Instant::now() - Duration::from_secs(301);
+        sessions.insert(old_flow, Session::Udp(old));
+        let actions = sessions.advance_timeouts();
+        assert_eq!(actions.usages.len(), 1);
+        assert!(sessions.get_mut(old_flow).is_none());
     }
 
     #[test]
     fn send_window_uses_the_full_tcp_sequence_space() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP listener");
-        let client = TcpStream::connect(listener.local_addr().expect("listener address"))
-            .expect("TCP client");
-        let _server = listener.accept().expect("TCP accept");
-        let session = TcpSession {
-            socket: client,
-            uid: 0,
-            local_sequence: 0x10,
-            remote_sequence: 0,
-            mss: 1460,
-            receive_window: 0,
-            receive_scale: 0,
-            send_window: 100_000,
-            send_scale: 0,
-            acknowledged: 0xffff_fff0,
-            unconfirmed: 0,
-            last_keep_alive: None,
-            state: TcpState::Established,
-            last_activity: Instant::now(),
-            sent: 0,
-            received: 0,
-            socks5: None,
-            socks_pending: Vec::new(),
-            socks_pending_offset: 0,
-            socks_response: Vec::new(),
-            dns_response: Vec::new(),
-            tls_client_hello: Vec::new(),
-            tls_sequence: None,
-            tls_inspected: false,
-            forward: BTreeMap::new(),
-            pending_fin: None,
-            local_socket_closed: false,
-        };
-        // The sequence wrapped by 32 bytes, plus one 40-byte header allowance.
+        let (mut session, _server) = tcp_session(TcpState::Established);
+        session.local_sequence = 0x10;
+        session.acknowledged = 0xffff_fff0;
+        session.send_window = 100_000;
         assert_eq!(session.available_send_window(), 99_928);
     }
 
     #[test]
     fn retransmit_cannot_rewrite_an_in_flight_segment() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP listener");
-        let target = listener.local_addr().expect("listener address");
-        let mut session = TcpSession::open(target, |_| Ok(()), 0, 0, 100, 1460, 0, 0, 0, None)
-            .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
+        let (mut session, _server) = tcp_session(TcpState::Established);
         session.queue(100, b"abc", false);
         session.forward.get_mut(&100).expect("queued segment").sent = 2;
         session.queue(100, b"abcdef", false);
@@ -791,13 +772,22 @@ mod tests {
     }
 
     #[test]
-    fn tcp_queue_keeps_first_bytes_across_out_of_order_overlaps() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP listener");
-        let target = listener.local_addr().expect("listener address");
-        let mut session = TcpSession::open(target, |_| Ok(()), 0, 0, 100, 1460, 0, 0, 0, None)
-            .expect("TCP session");
-        let _server = listener.accept().expect("TCP accept");
+    fn tcp_queue_trims_already_accepted_prefixes() {
+        let (mut session, _server) = tcp_session(TcpState::Established);
+        session.remote_sequence = 104;
+        session.queue(100, b"abcdefgh", false);
+        assert_eq!(
+            session
+                .forward
+                .get(&104)
+                .map(|segment| segment.data.as_slice()),
+            Some(b"efgh".as_slice())
+        );
+    }
 
+    #[test]
+    fn tcp_queue_keeps_first_bytes_across_out_of_order_overlaps() {
+        let (mut session, _server) = tcp_session(TcpState::Established);
         session.queue(108, b"ijkl", true);
         session.queue(100, b"abcdefghEFGH", true);
         session.queue(104, b"XXXXijklTAIL", true);
@@ -826,54 +816,18 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_tcp_sends_reset_then_lingers_closed() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("TCP listener");
-        let client = TcpStream::connect(listener.local_addr().expect("listener address"))
-            .expect("TCP client");
-        let _server = listener.accept().expect("TCP accept");
-        let flow = Flow {
-            version: Version::V4,
-            protocol: packet::TCP,
-            source: IpAddr::V4(Ipv4Addr::new(10, 1, 10, 2)),
-            destination: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            source_port: 40000,
-            destination_port: 443,
-        };
+    fn timed_out_tcp_sends_reset_and_finish_closing_removes_with_usage() {
+        let flow = flow(packet::TCP, 443);
+        let (mut tcp, _server) = tcp_session(TcpState::Established);
+        tcp.local_sequence = 123;
+        tcp.remote_sequence = 456;
+        tcp.sent = 12;
+        tcp.received = 34;
+        tcp.last_activity = Instant::now() - Duration::from_secs(3_601);
         let mut sessions = SessionTable::new();
-        sessions.insert(
-            flow,
-            Session::Tcp(TcpSession {
-                socket: client,
-                uid: 17,
-                local_sequence: 123,
-                remote_sequence: 456,
-                mss: 1460,
-                receive_window: 0,
-                receive_scale: 0,
-                send_window: u16::MAX.into(),
-                send_scale: 0,
-                acknowledged: 0,
-                unconfirmed: 0,
-                last_keep_alive: None,
-                state: TcpState::Established,
-                last_activity: Instant::now() - Duration::from_secs(3_601),
-                sent: 12,
-                received: 34,
-                socks5: None,
-                socks_pending: Vec::new(),
-                socks_pending_offset: 0,
-                socks_response: Vec::new(),
-                dns_response: Vec::new(),
-                tls_client_hello: Vec::new(),
-                tls_sequence: None,
-                tls_inspected: false,
-                forward: BTreeMap::new(),
-                pending_fin: None,
-                local_socket_closed: false,
-            }),
-        );
+        sessions.insert(flow, Session::Tcp(tcp));
 
-        let actions = sessions.advance_timeouts(409);
+        let actions = sessions.advance_timeouts();
         assert_eq!(actions.tcp_resets, vec![(flow, 123, 456)]);
         assert!(matches!(
             sessions.get_mut(flow),
@@ -885,12 +839,7 @@ mod tests {
         let usage = sessions.finish_closing();
         assert_eq!(usage.len(), 1);
         assert_eq!((usage[0].1.sent, usage[0].1.received), (12, 34));
-        assert!(matches!(
-            sessions.get_mut(flow),
-            Some(Session::Tcp(TcpSession {
-                state: TcpState::Closed,
-                ..
-            }))
-        ));
+        assert!(sessions.get_mut(flow).is_none());
+        assert!(sessions.finish_closing().is_empty());
     }
 }

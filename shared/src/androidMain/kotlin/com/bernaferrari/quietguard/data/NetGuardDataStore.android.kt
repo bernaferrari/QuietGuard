@@ -2,8 +2,10 @@ package com.bernaferrari.quietguard.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import kotlinx.coroutines.flow.first
 
 private var appContext: Context? = null
@@ -19,7 +21,8 @@ actual fun createPlatformDataStore(): DataStore<Preferences> {
             "Call initPreferencesDataStore(context) before accessing preferences on Android."
         }
     return PreferenceDataStoreFactory.create(
-        produceFile = { context.filesDir.resolve(dataStoreFileName) }
+        corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+        produceFile = { context.filesDir.resolve(dataStoreFileName) },
     )
 }
 

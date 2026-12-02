@@ -20,6 +20,7 @@ import com.bernaferrari.quietguard.ui.util.ConfirmDestructiveDialog
 import com.bernaferrari.quietguard.generated.resources.setting_options
 import com.bernaferrari.quietguard.generated.resources.setting_reset_to_value
 import com.bernaferrari.quietguard.generated.resources.setting_section_advanced
+import com.bernaferrari.quietguard.generated.resources.rules_paused
 import com.bernaferrari.quietguard.generated.resources.setting_section_firewall
 import com.bernaferrari.quietguard.generated.resources.setting_value_off
 import com.bernaferrari.quietguard.generated.resources.setting_value_on
@@ -206,7 +207,7 @@ fun AppRuleDetailScreen(
         ) {
             // ── Firewall ────────────────────────────
             DetailSection(
-                title = stringResource(Res.string.setting_section_firewall),
+                title = stringResource(if (rule.apply) Res.string.setting_section_firewall else Res.string.rules_paused),
             ) {
                 // IntrinsicSize.Min keeps both tiles the same height when one label wraps.
                 Row(

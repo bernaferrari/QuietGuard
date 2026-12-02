@@ -35,7 +35,6 @@ object Notifications {
     const val CHANNEL_FOREGROUND = "foreground"
     const val CHANNEL_NOTIFY = "notify"
     const val CHANNEL_ACCESS = "access"
-    const val CHANNEL_MALWARE = "malware"
 
     fun ensureChannels(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -66,14 +65,6 @@ object Notifications {
         access.setBypassDnd(true)
         nm.createNotificationChannel(access)
 
-        val malware = NotificationChannel(
-            CHANNEL_MALWARE,
-            context.getString(R.string.setting_malware),
-            NotificationManager.IMPORTANCE_HIGH,
-        )
-        malware.setSound(null, Notification.AUDIO_ATTRIBUTES_DEFAULT)
-        malware.setBypassDnd(true)
-        nm.createNotificationChannel(malware)
     }
 }
 

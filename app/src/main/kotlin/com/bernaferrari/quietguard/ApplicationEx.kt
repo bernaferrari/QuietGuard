@@ -5,7 +5,6 @@ import android.util.Log
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import com.bernaferrari.quietguard.data.initPreferencesDataStore
-import com.bernaferrari.quietguard.data.preferences
 import com.bernaferrari.quietguard.platform.installNetGuardPlatformBindings
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.annotation.KoinApplication
@@ -30,7 +29,6 @@ open class ApplicationEx : Application() {
             TAG,
             "Create version=" + Util.getSelfVersionName(this) + "/" + Util.getSelfVersionCode(this),
         )
-        preferences()
         WorkScheduler.scheduleHousekeeping(this)
 
         Notifications.ensureChannels(this)

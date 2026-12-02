@@ -11,9 +11,7 @@ internal class SinkholeDomainLists(
     private val prefs: PreferencesRepository,
 ) {
     private val blockedHosts = HashSet<String>()
-    private val malwareHosts = HashSet<String>()
     private var lastHostsModified = 0L
-    private var lastMalwareModified = 0L
 
     @Synchronized
     fun refreshHosts() =
@@ -23,32 +21,18 @@ internal class SinkholeDomainLists(
             target = blockedHosts,
             previousModified = lastHostsModified,
             setModified = { lastHostsModified = it },
-            includeTestDomain = true,
             description = "Hosts",
         )
 
     @Synchronized
-    fun refreshMalware() =
-        reload(
-            enabled = prefs.getBoolean("filter", false) && prefs.getBoolean("malware", false),
-            file = File(context.filesDir, MALWARE_FILE),
-            target = malwareHosts,
-            previousModified = lastMalwareModified,
-            setModified = { lastMalwareModified = it },
-            includeTestDomain = false,
-            description = "Malware",
-        )
-
-    @Synchronized fun isBlocked(domain: String): Boolean = domain in blockedHosts
-
-    @Synchronized fun isMalware(domain: String): Boolean = domain in malwareHosts
+    fun isBlocked(domain: String): Boolean =
+        domain.trimEnd('.').lowercase(java.util.Locale.ROOT) in blockedHosts
 
     @Synchronized fun blockedCount(): Int = blockedHosts.size
 
     @Synchronized
     fun clear() {
         blockedHosts.clear()
-        malwareHosts.clear()
     }
 
     private fun reload(
@@ -57,7 +41,6 @@ internal class SinkholeDomainLists(
         target: HashSet<String>,
         previousModified: Long,
         setModified: (Long) -> Unit,
-        includeTestDomain: Boolean,
         description: String,
     ) {
         if (!enabled || !file.exists() || !file.canRead()) {
@@ -80,7 +63,6 @@ internal class SinkholeDomainLists(
                 }
         target.clear()
         target.addAll(domains)
-        if (includeTestDomain) target.add(TEST_DOMAIN)
         setModified(modified)
         Log.i(TAG, "${domains.size} ${description.lowercase()} read")
     }
@@ -88,7 +70,5 @@ internal class SinkholeDomainLists(
     private companion object {
         const val TAG = "NetGuard.Service"
         const val HOSTS_FILE = "hosts.txt"
-        const val MALWARE_FILE = "malware.txt"
-        const val TEST_DOMAIN = "test.netguard.me"
     }
 }

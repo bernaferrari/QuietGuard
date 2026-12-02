@@ -28,8 +28,6 @@ import com.bernaferrari.quietguard.generated.resources.setting_update_result_ava
 import com.bernaferrari.quietguard.generated.resources.setting_validate
 import com.bernaferrari.quietguard.generated.resources.setting_vpn4
 import com.bernaferrari.quietguard.generated.resources.setting_vpn6
-import com.bernaferrari.quietguard.generated.resources.setting_watchdog
-import com.bernaferrari.quietguard.generated.resources.setting_wifi_home
 import com.bernaferrari.quietguard.generated.resources.settings_group_mobile
 import com.bernaferrari.quietguard.generated.resources.settings_group_screen
 import com.bernaferrari.quietguard.generated.resources.settings_group_local_network
@@ -53,6 +51,7 @@ import com.bernaferrari.quietguard.generated.resources.hosts_import_action
 import com.bernaferrari.quietguard.generated.resources.hosts_import_done
 import com.bernaferrari.quietguard.generated.resources.hosts_import_failed
 import com.bernaferrari.quietguard.platform.rememberHostsFileImporter
+import com.bernaferrari.quietguard.platform.rememberPhonePermissionRequester
 import com.bernaferrari.quietguard.generated.resources.setting_hosts_download
 import com.bernaferrari.quietguard.generated.resources.setting_hosts_url
 import com.bernaferrari.quietguard.generated.resources.setting_ip6
@@ -62,7 +61,6 @@ import com.bernaferrari.quietguard.generated.resources.setting_lockdown_other
 import com.bernaferrari.quietguard.generated.resources.setting_lockdown_wifi
 import com.bernaferrari.quietguard.generated.resources.setting_log_app
 import com.bernaferrari.quietguard.generated.resources.setting_log_retention_days
-import com.bernaferrari.quietguard.generated.resources.setting_malware
 import com.bernaferrari.quietguard.generated.resources.setting_metered
 import com.bernaferrari.quietguard.generated.resources.setting_metered_2g
 import com.bernaferrari.quietguard.generated.resources.setting_metered_3g
@@ -221,6 +219,11 @@ fun SettingsScreen(
         updateWidgets?.invoke()
     }
 
+    val requestPhonePermission = rememberPhonePermissionRequester { granted ->
+        if (granted) {
+            updateFlag("disable_on_call", true, reload = true)
+        }
+    }
     var hostImportResult by remember { mutableStateOf<Boolean?>(null) }
     val importHostsFile = rememberHostsFileImporter { hostImportResult = it }
     var updateCheckInProgress by remember { mutableStateOf(false) }
@@ -251,7 +254,7 @@ fun SettingsScreen(
     fun updateAppearance(mode: String) {
         viewModel.putString("appearance", mode)
         when (mode) {
-            "auto" -> viewModel.removeString("dark_theme")
+            "auto" -> viewModel.removeBoolean("dark_theme")
             "dark" -> viewModel.putBoolean("dark_theme", true)
             "light" -> viewModel.putBoolean("dark_theme", false)
         }
@@ -572,33 +575,13 @@ fun SettingsScreen(
                             onValueChange = { viewModel.putString("auto_enable", it) },
                         )
                     }
-                    item { first, last ->
-                        // Keep the raw text locally: re-deriving it from the saved set would
-                        // strip a trailing comma and make it impossible to type a second SSID.
-                        var homesText by remember {
-                            mutableStateOf(strSet("wifi_homes", emptySet()).joinToString(", "))
-                        }
-                        SettingTextRow(
-                            title = stringResource(Res.string.setting_wifi_home, SettingValuePlaceholder),
-                            value = homesText,
-                            isFirst = first,
-                            isLast = last,
-                            onValueChange = { value ->
-                                homesText = value
-                                val set =
-                                    value.split(",").map { it.trim() }
-                                        .filter { it.isNotEmpty() }.toSet()
-                                viewModel.putStringSet("wifi_homes", set)
-                            },
-                        )
-                    }
                 }
 
                 SettingsGroup(title = stringResource(Res.string.settings_group_metered)) {
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_metered),
-                            checked = bool("use_metered", true),
+                            checked = bool(PreferenceKeys.USE_METERED),
                             isFirst = first,
                             isLast = last,
                         ) { updateFlag("use_metered", it, reload = true) }
@@ -645,7 +628,13 @@ fun SettingsScreen(
                             checked = bool("disable_on_call", false),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("disable_on_call", it, reload = true) }
+                        ) { enabled ->
+                            if (enabled) {
+                                requestPhonePermission()
+                            } else {
+                                updateFlag("disable_on_call", false, reload = true)
+                            }
+                        }
                     }
                 }
             }
@@ -738,10 +727,10 @@ fun SettingsScreen(
                     item { first, last ->
                         SettingTogglePairRow(
                             firstTitle = stringResource(Res.string.setting_lockdown_wifi),
-                            firstChecked = bool("lockdown_wifi", false),
+                            firstChecked = bool(PreferenceKeys.LOCKDOWN_WIFI),
                             onFirstCheckedChange = { updateFlag("lockdown_wifi", it, reload = true) },
                             secondTitle = stringResource(Res.string.setting_lockdown_other),
-                            secondChecked = bool("lockdown_other", false),
+                            secondChecked = bool(PreferenceKeys.LOCKDOWN_OTHER),
                             onSecondCheckedChange = {
                                 updateFlag("lockdown_other", it, reload = true)
                             },
@@ -752,14 +741,6 @@ fun SettingsScreen(
                 }
 
                 SettingsGroup(title = stringResource(Res.string.settings_group_protection)) {
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_malware),
-                            checked = bool("malware", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("malware", it, reload = true) }
-                    }
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_track_usage),
@@ -805,7 +786,7 @@ fun SettingsScreen(
                                 Res.string.setting_stats_samples,
                                 SettingValuePlaceholder,
                             ),
-                            value = str("stats_samples", "10"),
+                            value = str("stats_samples", PreferenceKeys.STATS_SAMPLES_DEFAULT),
                             keyboardType = KeyboardType.Number,
                             isFirst = first,
                             isLast = last,
@@ -844,6 +825,7 @@ fun SettingsScreen(
                 ) {
                     FilledTonalButton(
                         onClick = { NetGuardPlatform.hosts.startHostsDownload() },
+                        enabled = NetGuardPlatform.hosts.hostsDownloadSupported,
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.weight(1f),
                     ) {

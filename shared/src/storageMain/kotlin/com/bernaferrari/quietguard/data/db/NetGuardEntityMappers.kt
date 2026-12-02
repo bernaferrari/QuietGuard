@@ -23,16 +23,18 @@ internal fun LogEntity.toLogEntry(formatTime: (Long) -> String = ::formatTimeHHm
 
 internal fun DnsEntity.toDnsEntry(): DnsEntry =
     DnsEntry(
+        id = id,
         time = time,
         qname = qname,
         aname = aname,
         resource = resource,
-        ttl = ttl?.toInt() ?: 0,
+        ttl = ttl ?: 0L,
         uid = uid ?: -1,
     )
 
 internal fun ForwardEntity.toForwardingEntry(): ForwardingEntry =
     ForwardingEntry(
+        id = id,
         protocol = protocol,
         dport = dport,
         raddr = raddr,
@@ -40,7 +42,7 @@ internal fun ForwardEntity.toForwardingEntry(): ForwardingEntry =
         ruid = ruid,
     )
 
-internal fun AccessWithCountRow.toAccessEntry(
+internal fun AccessEntity.toAccessEntry(
     formatTime: (Long) -> String = ::formatTimeHHmm
 ): AccessEntry =
     AccessEntry(

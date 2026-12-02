@@ -130,7 +130,6 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
             implementation(project(":sqliteWasmWorker"))
             implementation(libs.okio)
-            implementation("com.squareup.okio:okio-fakefilesystem:${libs.versions.okio.get()}")
             implementation(libs.androidx.datastore.preferences.core)
         }
 

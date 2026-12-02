@@ -127,10 +127,6 @@ actual fun registerUpdateCheckListener(
     }
 }
 
-actual fun exportDnsToFile(onComplete: (success: Boolean, error: String?) -> Unit) {
-    onComplete(false, "Export not available")
-}
-
 actual suspend fun loadAccessEntries(uid: Int): List<AccessEntry> {
     val time = localTimeFormatter()
     return dao().getAccessForUid(uid, 10).map { it.toAccessEntry(time::format) }

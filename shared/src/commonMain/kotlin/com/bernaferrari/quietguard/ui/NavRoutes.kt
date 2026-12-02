@@ -57,7 +57,7 @@ data object Forwarding : AppNavKey {
 }
 
 @Serializable
-data class AppRuleDetail(val uid: Int) : AppNavKey {
+data class AppRuleDetail(val packageName: String) : AppNavKey {
     override val route = "app_rule_detail"
 }
 

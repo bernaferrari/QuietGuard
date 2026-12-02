@@ -6,6 +6,7 @@ import com.bernaferrari.quietguard.demo.wasmSystemPackages
 fun installWasmPlatformBindings() {
     NetGuardPlatform.firewall =
         object : FirewallBridge {
+            override val updateCheckSupported: Boolean = false
             override fun reload(reason: String, userInteraction: Boolean) {}
 
             override fun reloadStats(reason: String) {}
@@ -30,14 +31,10 @@ fun installWasmPlatformBindings() {
 
     NetGuardPlatform.hosts =
         object : HostsBridge {
+            override val hostsDownloadSupported: Boolean = false
             override val downloadHostsAction: String = "wasm.download.hosts"
 
             override fun startHostsDownload() {}
-        }
-
-    NetGuardPlatform.workScheduler =
-        object : WorkSchedulerBridge {
-            override fun scheduleWatchdog(intervalMinutes: Int, enabled: Boolean) {}
         }
 
     NetGuardPlatform.ruleHelpers =

@@ -16,15 +16,17 @@ data class LogEntry(
 )
 
 data class DnsEntry(
+    val id: Long,
     val time: Long,
     val qname: String,
     val aname: String,
     val resource: String,
-    val ttl: Int,
+    val ttl: Long,
     val uid: Int,
 )
 
 data class ForwardingEntry(
+    val id: Long,
     val protocol: Int,
     val dport: Int,
     val raddr: String,
@@ -87,8 +89,6 @@ expect suspend fun loadAllRulesForPicker(): List<FirewallRule>
 expect fun registerUpdateCheckListener(
     onResult: (status: String?, version: String?) -> Unit
 ): () -> Unit
-
-expect fun exportDnsToFile(onComplete: (success: Boolean, error: String?) -> Unit)
 
 data class AccessEntry(
     val time: Long,

@@ -16,7 +16,7 @@ proptest! {
         }
         let _ = dns::parse_response(&data);
         let _ = tls::server_name(&data);
-        let _ = tls::record_length_if_complete(&data);
+        let _ = tls::parse_client_hello(&data);
         let mut fragments = Reassembler::default();
         let _ = fragments.push(&data);
     }

@@ -3,6 +3,7 @@ package com.bernaferrari.quietguard.domain
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.demo.wasmDemoAppList
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
+import kotlinx.coroutines.flow.first
 import org.koin.core.annotation.Single
 
 @Single
@@ -12,6 +13,7 @@ class WasmRulesRepository(
     private var cachedRules: List<FirewallRule>? = null
 
     override suspend fun loadRules(refresh: Boolean): List<FirewallRule> {
+        preferencesRepository.isLoaded.first { it }
         if (!refresh && cachedRules != null) {
             return cachedRules!!
         }
@@ -26,7 +28,7 @@ class WasmRulesRepository(
                     system = app.system,
                 )
             }
-        cachedRules = demo.map { applyPrefs(it) }
+        cachedRules = demo.map { applyPrefs(it.copy()) }
         return cachedRules!!
     }
 
@@ -50,7 +52,7 @@ class WasmRulesRepository(
         }
         NetGuardPlatform.firewall.reload("rule changed", false)
         NetGuardPlatform.widgets.updateFirewall()
-        cachedRules = allRules
+        cachedRules = allRules.map { current -> if (current.packageName == rule.packageName) rule.copy() else current.copy() }
     }
 
     private fun persistPref(
@@ -126,8 +128,8 @@ class WasmRulesRepository(
             name = name,
             wifi_blocked = wifiBlocked,
             other_blocked = otherBlocked,
-            wifi_default = false,
-            other_default = false,
+            wifi_default = wifiBlocked,
+            other_default = otherBlocked,
             internet = true,
             enabled = true,
             system = system,

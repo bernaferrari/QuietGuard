@@ -52,7 +52,7 @@ class AndroidRulesRepository(
         mobile: Boolean,
         includeOtherSettings: Boolean,
     ) {
-        val byPackage = allRules.associateBy { it.packageName }
+        val byPackage = allRules.distinctBy { it.packageName }.associateBy { it.packageName }
         val visited = mutableSetOf<String>()
         val affectedUids = mutableSetOf<Int>()
         val changes = mutableMapOf<String, Boolean?>()
@@ -68,26 +68,18 @@ class AndroidRulesRepository(
             }
 
             if (wifi) {
-                target.wifi_blocked = rule.wifi_blocked
-                store("wifi", target.wifi_blocked, target.wifi_default)
+                store("wifi", rule.wifi_blocked, target.wifi_default)
             }
             if (mobile) {
-                target.other_blocked = rule.other_blocked
-                store("other", target.other_blocked, target.other_default)
+                store("other", rule.other_blocked, target.other_default)
             }
             if (includeOtherSettings) {
-                target.apply = rule.apply
-                target.screen_wifi = rule.screen_wifi
-                target.screen_other = rule.screen_other
-                target.roaming = rule.roaming
-                target.lockdown = rule.lockdown
-                target.notify = rule.notify
-                store("apply", target.apply, true)
-                store("screen_wifi", target.screen_wifi, target.screen_wifi_default)
-                store("screen_other", target.screen_other, target.screen_other_default)
-                store("roaming", target.roaming, target.roaming_default)
-                store("lockdown", target.lockdown, false)
-                store("notify", target.notify, true)
+                store("apply", rule.apply, true)
+                store("screen_wifi", rule.screen_wifi, target.screen_wifi_default)
+                store("screen_other", rule.screen_other, target.screen_other_default)
+                store("roaming", rule.roaming, target.roaming_default)
+                store("lockdown", rule.lockdown, false)
+                store("notify", rule.notify, true)
             }
             target.related.forEach { name -> byPackage[name]?.let(::write) }
         }

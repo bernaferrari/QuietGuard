@@ -5,6 +5,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.platform.registerUpdateCheckListener
+import com.bernaferrari.quietguard.platform.NetGuardPlatform
+import com.bernaferrari.quietguard.platform.writeSocks5Credentials
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -29,7 +33,41 @@ class SettingsViewModel(
 
     fun putInt(key: String, value: Int) = preferencesRepository.putInt(key, value)
 
+    fun saveNetworkConfig(
+        values: Map<String, String>,
+        socksEnabled: Boolean,
+        replaceCredentials: Pair<String, String>?,
+        removeCredentials: Boolean,
+        onSuccess: () -> Unit,
+        onError: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            try {
+                when {
+                    removeCredentials -> writeSocks5Credentials("", "")
+                    replaceCredentials != null ->
+                        writeSocks5Credentials(replaceCredentials.first, replaceCredentials.second)
+                }
+                preferencesRepository.saveNetworkSettings(
+                    strings = values,
+                    flags = buildMap {
+                        put("socks5_enabled", socksEnabled)
+                        if (socksEnabled) put("filter", true)
+                    },
+                )
+                NetGuardPlatform.firewall.reload("network settings", false)
+                onSuccess()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                onError()
+            }
+        }
+    }
+
     fun removeString(key: String) = preferencesRepository.removeString(key)
+
+    fun removeBoolean(key: String) = preferencesRepository.removeBoolean(key)
 
     fun getBoolean(key: String, default: Boolean = false): Boolean =
         preferencesRepository.getBoolean(key, default)

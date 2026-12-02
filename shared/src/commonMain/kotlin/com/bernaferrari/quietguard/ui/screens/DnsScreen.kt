@@ -49,7 +49,6 @@ import com.bernaferrari.quietguard.generated.resources.label_ttl
 import com.bernaferrari.quietguard.generated.resources.label_uid
 import com.bernaferrari.quietguard.generated.resources.menu_cleanup
 import com.bernaferrari.quietguard.generated.resources.menu_clear
-import com.bernaferrari.quietguard.generated.resources.menu_export
 import com.bernaferrari.quietguard.generated.resources.menu_refresh
 import com.bernaferrari.quietguard.generated.resources.msg_completed
 import com.bernaferrari.quietguard.generated.resources.msg_invalid
@@ -63,7 +62,6 @@ import com.bernaferrari.quietguard.generated.resources.ui_empty_dns_title
 import com.bernaferrari.quietguard.generated.resources.ui_filter_all
 import com.bernaferrari.quietguard.generated.resources.ui_loading
 import com.bernaferrari.quietguard.platform.DnsEntry
-import com.bernaferrari.quietguard.platform.showToast
 import com.bernaferrari.quietguard.ui.components.ConnectedToggleButtonRow
 import com.bernaferrari.quietguard.ui.components.groupItemShape
 import com.bernaferrari.quietguard.ui.icons.Icon
@@ -90,8 +88,6 @@ fun DnsScreen(
     val dnsUi by viewModel.uiState.collectAsStateWithLifecycle()
     val entries = dnsUi.entries.data
     val isLoading = !dnsUi.entries.isReady && entries.isEmpty() && !dnsUi.entries.hasFailed
-    val completedMessage = stringResource(Res.string.msg_completed)
-    val invalidMessage = stringResource(Res.string.msg_invalid)
     var showActions by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     var refreshTurns by remember { mutableIntStateOf(0) }
@@ -168,20 +164,6 @@ fun DnsScreen(
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(Res.string.menu_export)) },
-                                    leadingIcon = {
-                                        Icon(icon = MaterialSymbols.Filled.Download, contentDescription = null)
-                                    },
-                                    onClick = {
-                                        showActions = false
-                                        viewModel.export { success, error ->
-                                            showToast(
-                                                if (success) completedMessage else error ?: invalidMessage,
-                                            )
-                                        }
-                                    },
-                                )
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -313,7 +295,7 @@ private fun DnsResults(
             ) {
                 itemsIndexed(
                     items = filteredEntries,
-                    key = { _, entry -> "${entry.qname}_${entry.aname}_${entry.resource}_${entry.time}" },
+                    key = { _, entry -> entry.id },
                 ) { index, entry ->
                     DnsEntryCard(
                         entry = entry,

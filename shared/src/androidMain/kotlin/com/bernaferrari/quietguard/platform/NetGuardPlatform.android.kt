@@ -13,7 +13,7 @@ import org.koin.core.context.GlobalContext
 actual object PlatformContext {
     actual fun isAndroid(): Boolean = true
 
-    actual fun isDemoMode(): Boolean = false
+    actual fun isDemoMode(): Boolean = PlatformRuntime.demoModeOverride
 
     actual fun prefersReducedMotion(): Boolean =
         Settings.Global.getFloat(
@@ -23,7 +23,13 @@ actual object PlatformContext {
         ) == 0f
 }
 
-actual fun onDemoFirewallToggled(enabled: Boolean) {}
+actual fun onDemoFirewallToggled(enabled: Boolean) {
+    if (PlatformRuntime.demoModeOverride) {
+        ProtectionStateReporter.publishSimulated(
+            if (enabled) ProtectionState.Active else ProtectionState.Off
+        )
+    }
+}
 
 actual fun requestNotificationPermission(onResult: (Boolean) -> Unit) {
     onResult(NotificationManagerCompat.from(appContext()).areNotificationsEnabled())

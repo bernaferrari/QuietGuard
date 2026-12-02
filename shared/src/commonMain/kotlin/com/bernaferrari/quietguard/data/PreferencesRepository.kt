@@ -187,6 +187,20 @@ class PreferencesRepository(
         completion.await()
     }
 
+    suspend fun saveNetworkSettings(strings: Map<String, String>, flags: Map<String, Boolean>) {
+        val completion = CompletableDeferred<Unit>()
+        update(completion) { preferences ->
+            strings.forEach { (name, value) ->
+                val key = stringPreferencesKey(name)
+                if (value.isBlank()) preferences -= key else preferences[key] = value.trim()
+            }
+            flags.forEach { (name, value) ->
+                preferences[booleanPreferencesKey(name)] = value
+            }
+        }
+        completion.await()
+    }
+
     private fun update(
         completion: CompletableDeferred<Unit>? = null,
         mutator: (MutablePreferences) -> Unit,

@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <AppFunctionAppMetadata xmlns:appfn="http://schemas.android.com/apk/androidx.appfunctions"
-    appfn:instructions="Provides tools for controlling the QuietGuard on-device firewall, lockdown mode, per-app internet access, and recent blocked connections.
+    appfn:instructions="Provides read-only tools for inspecting the QuietGuard on-device firewall, per-app internet access state, and recent blocked connections.
 Operational Patterns:
-  - Use 'searchApps' to resolve an app package name before calling 'getAppFirewallStatus' or 'setAppInternetBlocked'.
-  - Use 'getFirewallStatus' before changing global firewall or lockdown state.
-  - When 'setFirewallEnabled' returns a confirmationIntent, the user must approve VPN access in the app UI.
+  - Use 'searchApps' to resolve an app package name before calling 'getAppFirewallStatus'.
+  - Use 'getFirewallStatus' to inspect global firewall and lockdown state.
 Constraints:
-  - Enabling the firewall requires VPN permission granted by the user.
-  - Per-app changes apply to Wi-Fi, mobile data, or both.
+  - These functions never change firewall configuration.
   - Blocked connection history is limited to 20 entries per request."
     appfn:displayDescription="@string/app_function_app_display_description" />

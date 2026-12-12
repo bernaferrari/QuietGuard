@@ -24,6 +24,9 @@ runs:
 
     - name: Set up Android SDK
       uses: android-actions/setup-android@v3
+      with:
+        # The default package list includes the retired SDK "tools" package.
+        packages: platform-tools
 
     - name: Install NDK (quietguard.ndkVersion)
       shell: bash

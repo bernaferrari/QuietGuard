@@ -23,7 +23,7 @@ val uniffiOutputDirectory = layout.buildDirectory.dir("generated/source/uniffi")
 val hostRustTargetDirectory = layout.buildDirectory.dir("rustHost")
 val uniffiBindgenTargetDirectory = layout.buildDirectory.dir("rustBindgen")
 val androidRustTargetDirectory = layout.buildDirectory.dir("rustAndroid")
-val hostRustLibrary = hostRustTargetDirectory.map { it.file("release/${System.mapLibraryName("netguard")}") }
+val hostRustLibrary = hostRustTargetDirectory.map { it.file("debug/${System.mapLibraryName("netguard")}") }
 val androidNdkVersion =
     (findProperty("quietguard.ndkVersion") as String?)
         ?: error("Set quietguard.ndkVersion in gradle.properties")
@@ -59,7 +59,8 @@ val buildUniffiLibrary = tasks.register<Exec>("buildUniffiLibrary") {
     inputs.files(rustSources)
     outputs.file(hostRustLibrary)
     environment("CARGO_TARGET_DIR", hostRustTargetDirectory.get().asFile)
-    commandLine("cargo", "build", "--release")
+    // Bindgen reads the ELF symbol table. Only the Android libraries should be stripped.
+    commandLine("cargo", "build", "--locked", "--lib")
 }
 val generateUniffiKotlin = tasks.register<Exec>("generateUniffiKotlin") {
     dependsOn(buildUniffiLibrary)

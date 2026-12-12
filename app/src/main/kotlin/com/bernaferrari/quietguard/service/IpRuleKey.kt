@@ -25,23 +25,3 @@ internal class IpRuleKey(
 
     override fun toString(): String = "v$version p$protocol port=$destinationPort uid=$uid"
 }
-
-/** Mutable DNS-derived decision, refreshed when its TTL is observed again. */
-internal class IpRule(
-    private val key: IpRuleKey,
-    private val name: String,
-    private val block: Boolean,
-    private var observedAt: Long,
-    private var ttl: Long,
-) {
-    fun isBlocked(): Boolean = block
-
-    fun isExpired(now: Long = System.currentTimeMillis()): Boolean = now > observedAt + ttl * 2
-
-    fun refresh(observedAt: Long, ttl: Long) {
-        this.observedAt = observedAt
-        this.ttl = ttl
-    }
-
-    override fun toString(): String = "$key $name"
-}

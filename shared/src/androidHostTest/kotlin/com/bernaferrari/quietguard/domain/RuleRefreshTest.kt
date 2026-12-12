@@ -2,6 +2,7 @@ package com.bernaferrari.quietguard.domain
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.viewModelScope
+import com.bernaferrari.quietguard.data.TrafficRepository
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.ui.main.MainViewModel
 import java.io.File
@@ -32,7 +33,7 @@ class RuleRefreshTest {
         }
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         try {
-            val model = MainViewModel(prefs, repo)
+            val model = MainViewModel(prefs, repo, TrafficRepository())
             try {
                 model.ensureRulesLoaded()
                 runCurrent()

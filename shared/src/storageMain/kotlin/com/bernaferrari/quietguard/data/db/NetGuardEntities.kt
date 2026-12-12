@@ -117,6 +117,7 @@ data class AccessUnsetRow(
 )
 
 data class AccessDnsRow(
+    val aname: String?,
     val uid: Int,
     val version: Int,
     val protocol: Int,

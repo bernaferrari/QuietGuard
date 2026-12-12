@@ -99,14 +99,6 @@ object Util {
     }
 
     @JvmStatic
-    fun isWifiActive(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
-        val active = cm?.underlay() ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-    }
-
-    @JvmStatic
     fun isMeteredNetwork(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
         val network = cm?.underlay() ?: return false
@@ -114,14 +106,15 @@ object Util {
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
     }
 
-    @JvmStatic
-    fun getNetworkType(context: Context): Int {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager?
-        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
-        val active = cm?.underlay()
-        val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+    fun getNetworkGeneration(context: Context): String? {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        return getNetworkGeneration(context, cm.underlay()?.let(cm::getNetworkCapabilities))
+    }
+
+    fun getNetworkGeneration(context: Context, caps: NetworkCapabilities?): String? {
+        val tm = context.getSystemService(TelephonyManager::class.java)
         val isCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-        return if (isCellular) {
+        val type = if (isCellular) {
             try {
                 tm?.dataNetworkType ?: TelephonyManager.NETWORK_TYPE_UNKNOWN
             } catch (_: SecurityException) {
@@ -130,29 +123,15 @@ object Util {
         } else {
             TelephonyManager.NETWORK_TYPE_UNKNOWN
         }
-    }
-
-    @JvmStatic
-    fun getNetworkGeneration(context: Context): String? {
-        val type = getNetworkType(context)
         return if (type == TelephonyManager.NETWORK_TYPE_UNKNOWN) null
         else getNetworkGeneration(type)
-    }
-
-    @JvmStatic
-    fun isRoaming(context: Context): Boolean {
-        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
-        if (tm != null) {
-            return tm.isNetworkRoaming
-        }
-        return false
     }
 
     @JvmStatic
     fun isNational(context: Context): Boolean {
         return try {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager?
-            tm != null && tm.simCountryIso != null && tm.simCountryIso == tm.networkCountryIso
+            tm != null && !tm.simCountryIso.isNullOrBlank() && tm.simCountryIso == tm.networkCountryIso
         } catch (_: Throwable) {
             false
         }

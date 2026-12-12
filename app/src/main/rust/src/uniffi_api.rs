@@ -90,6 +90,7 @@ pub struct NativeRedirect {
     pub address: String,
     pub port: i32,
     pub redirected: bool,
+    pub admitted_at_millis: i64,
 }
 
 #[derive(uniffi::Record)]
@@ -116,7 +117,12 @@ pub trait NativeCallbacks: Send + Sync {
     fn uid_for(&self, flow: NativeFlow) -> i32;
     fn allow(&self, packet: NativePacket) -> Option<NativeRedirect>;
     fn domain_blocked(&self, name: String) -> bool;
-    fn log_dns_blocked(&self, packet: NativePacket);
+    fn log_blocked(
+        &self,
+        packet: NativePacket,
+        syn_time_millis: Option<i64>,
+        hostname: Option<String>,
+    );
     fn dns_resolved(&self, record: NativeDnsRecord);
     fn protect_socket(&self, fd: i32) -> bool;
     fn usage(&self, usage: NativeUsage);
@@ -330,15 +336,28 @@ impl Callbacks for UniFfiCallbacks {
         let redirect = self.callbacks.allow(native_packet(packet))?;
         let address = redirect.address.parse::<IpAddr>().ok()?;
         let port = u16::try_from(redirect.port).ok()?;
-        Some(Redirect { address, port })
+        Some(Redirect {
+            address,
+            port,
+            admitted_at_millis: redirect.admitted_at_millis,
+        })
     }
 
     fn domain_blocked(&mut self, name: &str) -> bool {
         self.callbacks.domain_blocked(name.to_owned())
     }
 
-    fn log_dns_blocked(&mut self, packet: &PacketInfo) {
-        self.callbacks.log_dns_blocked(native_packet(packet));
+    fn log_blocked(
+        &mut self,
+        packet: &PacketInfo,
+        syn_time_millis: Option<i64>,
+        hostname: Option<&str>,
+    ) {
+        self.callbacks.log_blocked(
+            native_packet(packet),
+            syn_time_millis,
+            hostname.map(str::to_owned),
+        );
     }
 
     fn dns_resolved(&mut self, record: &dns::ResolvedRecord, uid: i32) {
@@ -451,7 +470,13 @@ mod tests {
         fn domain_blocked(&self, _name: String) -> bool {
             false
         }
-        fn log_dns_blocked(&self, _packet: NativePacket) {}
+        fn log_blocked(
+            &self,
+            _packet: NativePacket,
+            _syn_time_millis: Option<i64>,
+            _hostname: Option<String>,
+        ) {
+        }
         fn dns_resolved(&self, _record: NativeDnsRecord) {}
         fn protect_socket(&self, _fd: i32) -> bool {
             self.protected.store(true, Ordering::Release);

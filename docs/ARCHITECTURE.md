@@ -71,6 +71,12 @@ Packages worth knowing:
 `:app` is a NetGuard-descended VPN host, now Kotlin, wired to the Rust engine:
 
 - `ServiceSinkhole` — `VpnService`, tunnel lifecycle, housekeeping
+- `NetworkPolicy` — shared app decisions for the current connection, roaming, screen and Lockdown
+- `ProtectionStateReporter` — publishes the installed app policy while the owning service is active
+- `TunnelConfiguration` — Android routes, DNS and package selection
+- `FirewallPolicy` — packet decision order, including Lockdown and UDP handling
+- `DestinationRules` — per-UID address rules and DNS-derived expiration
+- `SinkholeNetworkMonitor` — best matching non-VPN network and handoff callbacks
 - `service/NativeVpnEngineController` — UniFFI `NativeEngine`
 - `platform/NetGuardPlatformBindings` — installs Android implementations of the shared bridges
 - Workers, tiles, widgets, IAB leftovers — host-only; not the shared UI architecture
@@ -78,12 +84,28 @@ Packages worth knowing:
 Native build: Cargo cross-compiles `libnetguard.so` per ABI; UniFFI generates Kotlin into
 `app/build/generated/source/uniffi`. Limit ABIs with `-Pquietguard.abis=arm64-v8a` (local/release).
 NDK version is **only** `quietguard.ndkVersion` in `gradle.properties`. The Release workflow
-installs that value via `scripts/quietguard-ndk-version.sh`; everyday CI does not touch the NDK.
+installs that value via `scripts/quietguard-ndk-version.sh`; the Android and VPN CI jobs also install it.
 
 ## Rust engine
 
 `app/src/main/rust` — packet parse, sessions, DNS/TLS helpers, SOCKS5 optional path, UniFFI API.
 `cargo test` covers this crate (CI **Rust** job). The old C/JNI tree is not maintained.
+
+### Logging and persistence
+
+The packet worker updates matching destination rules in memory before returning from DNS callbacks.
+The bounded log worker writes DNS history, connections and usage in order. Under sustained overload,
+history can be incomplete. Each address keeps separate expirations per DNS source. A block takes
+precedence while it is live. Numeric rules remain until explicitly removed.
+
+The engine reports SOCKS5 protocol denials before recording any admission. A later TLS hostname
+denial replaces the matching TCP admission in a single Room transaction using its timestamp,
+UID and socket tuple. An allowed decision means the firewall permitted the connection attempt,
+without guaranteeing that a remote server answered.
+
+Ordinary preference edits are optimistic. The serialized writer replays pending edits over
+the last committed state on failure, warns the UI and requests a policy reload for rolled-back rules.
+Network configuration and encrypted proxy credentials commit together before publication.
 
 ## Wasm demo
 
@@ -143,4 +165,5 @@ An empty collection is empty **only** when the resource is ready. Do not infer r
 | Push/PR **KMP web** | Wasm distribution (`scripts/verify-web-deploy.sh`) |
 | Push/PR **Rust** | Host `cargo test` in `app/src/main/rust` (no NDK) |
 | Push/PR **Android**, local `scripts/verify-android-ci.sh` | Shared and app host tests + arm64 debug APK |
+| Push/PR **VPN** | Android 36 emulator, separate test UID, TCP probes and Room instrumentation |
 | Tag `v*` **Release** | NDK + arm64 APK via `.github/actions/setup-android-ndk-rust` |

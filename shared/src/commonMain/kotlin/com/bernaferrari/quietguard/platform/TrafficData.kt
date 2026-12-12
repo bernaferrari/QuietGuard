@@ -13,7 +13,10 @@ data class LogEntry(
     val dname: String?,
     val uid: Int,
     val allowed: Int,
+    val blockReason: BlockReason? = null,
 )
+
+enum class BlockReason { ProxyProtocol, Hostname, OversizedHandshake, Dns }
 
 data class DnsEntry(
     val id: Long,
@@ -38,6 +41,8 @@ data class AppDisplayInfo(
     val label: String,
     val packageName: String?,
 )
+
+expect suspend fun countBlockedToday(): Long
 
 expect suspend fun loadLogs(
     udp: Boolean,

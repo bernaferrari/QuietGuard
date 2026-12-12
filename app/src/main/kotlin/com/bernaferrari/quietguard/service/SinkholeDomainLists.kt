@@ -2,6 +2,7 @@ package com.bernaferrari.quietguard.service
 
 import android.content.Context
 import android.util.Log
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import java.io.File
 
@@ -16,7 +17,7 @@ internal class SinkholeDomainLists(
     @Synchronized
     fun refreshHosts() =
         reload(
-            enabled = prefs.getBoolean("filter", false) && prefs.getBoolean("use_hosts", false),
+            enabled = prefs.getBoolean(PreferenceKeys.FILTER) && prefs.getBoolean("use_hosts", false),
             file = File(context.filesDir, HOSTS_FILE),
             target = blockedHosts,
             previousModified = lastHostsModified,

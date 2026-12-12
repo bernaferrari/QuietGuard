@@ -22,6 +22,21 @@ jobs:
       - uses: ./.github/actions/setup-android-ndk-rust
       - run: ./scripts/verify-android-ci.sh
 
+  vpn:
+    name: VPN enforcement on Android 36
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-android-ndk-rust
+        with:
+          rust-targets: x86_64-linux-android
+          rust-cache-key: rust-android-x86_64
+      - run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -Pquietguard.abis=x86_64
+      - name: Enable emulator acceleration
+        run: sudo chown "$(id -u)" /dev/kvm
+      - run: ./scripts/verify-vpn-emulator.sh
+
   web:
     name: KMP web
     runs-on: ubuntu-latest

@@ -40,6 +40,16 @@ encrypted against an unlocked-device attacker with backup or root access.
 - Enterprise MDM / perfect always-on VPN across all OEM skins
 - Treating the **web demo** as security software
 
+## Lockdown
+
+Android switches each app’s default network asynchronously. A successful tunnel setup means QuietGuard is ready to process routed traffic. Connections started before Android switches an app to the VPN can still use its previous network.
+
+Outside Lockdown, unmanaged system processes retain network access. This includes Android’s DNS resolver, which has a UID but no installed package that QuietGuard can exclude through the VPN builder.
+
+On networks where Lockdown is enabled, an app must be explicitly allowed in Lockdown and pass its normal network, screen and roaming rules. Paused rules, unmanaged system packages, unknown applications, UDP exemptions and excluded subnets do not grant access. QuietGuard itself stays outside its tunnel to operate the firewall. Android apps sharing a UID share network permissions.
+
+Basic mode captures every other app and lets permitted packages use the underlying network directly. Filtering mode evaluates the captured UID before address exceptions. An explicit destination block still applies to an allowed app. Outside Lockdown, Play builds allow traffic from positive UIDs missing from the visible package list for compatibility.
+
 ## Residual risks
 
 - OEM battery optimization / “network restrictions” killing or pausing the VPN
@@ -52,6 +62,10 @@ encrypted against an unlocked-device attacker with backup or root access.
 ## Residual app-initiated egress (control flow)
 
 These paths are **not** the packet filter. They are QuietGuard’s own HTTP(S) or optional proxying.
+
+### DNS
+
+QuietGuard uses Android network callbacks to track connectivity. In filtering mode the resolver uses configured and system DNS servers and can add Google Public DNS if the list is empty or local resolvers were removed. See `SinkholeDnsResolver.kt`.
 
 ### GitHub Releases update check
 
@@ -73,7 +87,9 @@ These paths are **not** the packet filter. They are QuietGuard’s own HTTP(S) o
 ### Optional SOCKS5
 
 - `socks5_enabled` defaults to **false**.
-- When enabled, **allowed** TCP may be proxied to the user-configured SOCKS5 endpoint.
+- Enabling the proxy requires filtering. Changing its endpoint clears stored credentials unless replacements are supplied.
+- Captured TCP connections permitted by the firewall use the proxy. The engine rejects captured UDP and ICMP while the proxy is active. This can affect DNS and other services that rely on UDP.
+- Apps and subnets excluded from the tunnel use the underlying network directly.
 
 ### Dead / inherited helpers
 

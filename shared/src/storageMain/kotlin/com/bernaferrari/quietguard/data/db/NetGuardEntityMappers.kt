@@ -3,6 +3,7 @@ package com.bernaferrari.quietguard.data.db
 import com.bernaferrari.quietguard.platform.AccessEntry
 import com.bernaferrari.quietguard.platform.DnsEntry
 import com.bernaferrari.quietguard.platform.ForwardingEntry
+import com.bernaferrari.quietguard.platform.BlockReason
 import com.bernaferrari.quietguard.platform.LogEntry
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
 
@@ -18,6 +19,12 @@ internal fun LogEntity.toLogEntry(formatTime: (Long) -> String = ::formatTimeHHm
         dname = dname,
         uid = uid ?: -1,
         allowed = allowed ?: -1,
+        blockReason = if (allowed != 0) null else when (data) {
+            "SOCKS5 requires TCP" -> BlockReason.ProxyProtocol
+            "Blocked TLS hostname" -> BlockReason.Hostname
+            "TLS ClientHello too large" -> BlockReason.OversizedHandshake
+            else -> if (data?.startsWith("qtype ") == true) BlockReason.Dns else null
+        },
     )
 }
 

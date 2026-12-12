@@ -9,9 +9,7 @@ import androidx.appfunctions.AppFunctionService
 import androidx.appfunctions.AppFunctionServiceEntryPoint
 import com.bernaferrari.quietguard.AndroidFirewallDatabase
 import com.bernaferrari.quietguard.Util
-import com.bernaferrari.quietguard.data.preferences
 import com.bernaferrari.quietguard.domain.AndroidRulesRepository
-import com.bernaferrari.quietguard.domain.NetworkRuleState
 import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.platform.ProtectionState
 import com.bernaferrari.quietguard.platform.ProtectionStateReporter
@@ -20,7 +18,7 @@ import kotlinx.coroutines.withContext
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
-/** Exposes NetGuard firewall controls to the Android intelligence system. */
+/** Exposes QuietGuard firewall controls to the Android intelligence system. */
 @RequiresApi(36)
 @AppFunctionServiceEntryPoint(serviceName = "QuietGuardAppFunctionService", appFunctionXmlFileName = "quietguard_functions")
 abstract class AppFunctions : AppFunctionService(), KoinComponent {
@@ -35,18 +33,18 @@ abstract class AppFunctions : AppFunctionService(), KoinComponent {
         withContext(Dispatchers.IO) {
             val rules = rulesRepository.loadAllRules()
             val blockedApps = rules.count { rule ->
-                rule.installedPackage && rule.internet && rule.networkRuleState == NetworkRuleState.Blocked
+                rule.installedPackage && rule.internet && rule.isRestricted
             }
             FirewallStatus(
                 enabled = ProtectionStateReporter.state.value == ProtectionState.Active,
-                lockdown = context.preferences().getBoolean("lockdown", false),
+                lockdown = ProtectionStateReporter.policy.value?.lockdown == true,
                 blockedAppCount = blockedApps,
             )
         }
 
     /**
-     * Searches installed apps that NetGuard can manage. Use the returned package name with
-     * [getAppFirewallStatus] or [setAppInternetBlocked].
+     * Searches installed apps that QuietGuard can manage. Use the returned package name with
+     * [getAppFirewallStatus].
      *
      * @param query App display name or package name fragment. Null or blank returns the first
      *   manageable apps.
@@ -169,9 +167,9 @@ abstract class AppFunctions : AppFunctionService(), KoinComponent {
     /** Current global firewall state. */
     @AppFunctionSerializable(isDescribedByKDoc = true)
     data class FirewallStatus(
-        /** Whether the NetGuard VPN firewall is currently enforcing. */
+        /** Whether the QuietGuard VPN firewall is currently enforcing. */
         val enabled: Boolean,
-        /** Whether global lockdown mode is active. */
+        /** Whether the active network is under Lockdown. */
         val lockdown: Boolean,
         /** Number of apps with at least one blocked network path. */
         val blockedAppCount: Int,

@@ -17,7 +17,7 @@ import java.text.Collator
 import java.util.Locale
 import org.xmlpull.v1.XmlPullParser
 
-class Rule private constructor(info: PackageInfo, context: Context) {
+class Rule private constructor(info: PackageInfo, context: Context, forEnforcement: Boolean) {
     var visible = true
         private set
 
@@ -133,10 +133,12 @@ class Rule private constructor(info: PackageInfo, context: Context) {
             }
 
             else -> {
-                name = getLabel(info, context)
                 system = isSystem(packageNameValue, context)
-                internet = hasInternet(packageNameValue, context)
-                enabled = isEnabled(info, context)
+                if (!forEnforcement) {
+                    name = getLabel(info, context)
+                    internet = hasInternet(packageNameValue, context)
+                    enabled = isEnabled(info, context)
+                }
             }
         }
     }
@@ -223,7 +225,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
         }
 
         @JvmStatic
-        fun getRules(all: Boolean, context: Context, refresh: Boolean = false): List<Rule> {
+        fun getRules(all: Boolean, context: Context, refresh: Boolean = false, forEnforcement: Boolean = false): List<Rule> {
             synchronized(cacheLock) {
                 if (refresh) clearCache()
                 val default_wifi = context.preferences().getBoolean(PreferenceKeys.WHITELIST_WIFI)
@@ -369,14 +371,14 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                     }
                 listPI.add(nobody)
 
-                val hostCounts = AndroidFirewallDatabase.getInstance(context).getHostCounts()
+                val hostCounts = if (forEnforcement) emptyMap() else AndroidFirewallDatabase.getInstance(context).getHostCounts()
                 val packagesByUid = listPI.groupBy { it.applicationInfo?.uid }
                 for (info in listPI) {
                     try {
                         val appInfo = info.applicationInfo ?: continue
                         if (appInfo.uid == Process.myUid()) continue
 
-                        val rule = Rule(info, context)
+                        val rule = Rule(info, context, forEnforcement)
 
                         if (pre_system.containsKey(info.packageName)) {
                             rule.system = pre_system[info.packageName] == true
@@ -486,6 +488,7 @@ class Rule private constructor(info: PackageInfo, context: Context) {
                     }
                 }
 
+                if (forEnforcement) return listRules
                 val collator =
                     Collator.getInstance(Locale.getDefault()).apply {
                         strength = Collator.SECONDARY

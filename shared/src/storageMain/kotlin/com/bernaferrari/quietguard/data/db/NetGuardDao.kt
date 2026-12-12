@@ -15,47 +15,48 @@ import kotlinx.coroutines.flow.Flow
 interface NetGuardDao {
     @Insert suspend fun insertLog(entity: LogEntity): Long
 
+    // Match the original admission, even for a slow handshake. Concurrent connections
+    // to the same server must keep their own rows, as must unrelated denied attempts.
     @Query(
         """
-        DELETE FROM log
-        WHERE time > :afterTime
-          AND protocol = :protocol
-          AND version = :version
-          AND flags = :flags
-          AND daddr = :daddr
-          AND dport = :dport
-          AND uid = :uid
+        DELETE FROM log WHERE ID = (
+            SELECT ID FROM log
+            WHERE time = :at AND allowed = 1 AND protocol = 6 AND flags LIKE 'S%'
+              AND version = :version AND uid = :uid
+              AND saddr = :saddr AND sport = :sport
+              AND daddr = :daddr AND dport = :dport
+            ORDER BY ID DESC LIMIT 1
+        )
         """
     )
-    suspend fun deleteSynSniLogs(
-        afterTime: Long,
-        protocol: Int,
-        version: Int,
-        flags: String,
-        daddr: String,
-        dport: Int,
-        uid: Int,
+    suspend fun deleteAdmittedSyn(
+        at: Long,
+        version: Int?,
+        uid: Int?,
+        saddr: String?,
+        sport: Int?,
+        daddr: String?,
+        dport: Int?,
     ): Int
 
     @Transaction
-    suspend fun insertLogEntry(
-        entity: LogEntity,
-        deleteSynSni: Boolean,
-        synSniAfterTime: Long,
-    ) {
-        if (deleteSynSni) {
-            deleteSynSniLogs(
-                afterTime = synSniAfterTime,
-                protocol = requireNotNull(entity.protocol),
-                version = requireNotNull(entity.version),
-                flags = "S",
-                daddr = requireNotNull(entity.daddr),
-                dport = requireNotNull(entity.dport),
-                uid = requireNotNull(entity.uid),
+    suspend fun insertLogEntry(entity: LogEntity, replacesSynAt: Long?) {
+        if (replacesSynAt != null && entity.protocol == 6 && entity.allowed == 0) {
+            deleteAdmittedSyn(
+                at = replacesSynAt,
+                version = entity.version,
+                uid = entity.uid,
+                saddr = entity.saddr,
+                sport = entity.sport,
+                daddr = entity.daddr,
+                dport = entity.dport,
             )
         }
         insertLog(entity)
     }
+
+    @Query("SELECT COUNT(*) FROM log WHERE allowed = 0 AND time BETWEEN :start AND :now")
+    suspend fun countBlocked(start: Long, now: Long): Long
 
     @Query("DELETE FROM log WHERE :uid < 0 OR uid = :uid") suspend fun deleteLogs(uid: Int)
 
@@ -264,7 +265,7 @@ interface NetGuardDao {
         }
     }
 
-    @Query("DELETE FROM dns WHERE time + ttl < :now") suspend fun cleanupDns(now: Long): Int
+    @Query("DELETE FROM dns WHERE time + ttl <= :now") suspend fun cleanupDns(now: Long): Int
 
     @Query("DELETE FROM dns") suspend fun deleteAllDns()
 
@@ -301,15 +302,13 @@ interface NetGuardDao {
 
     @Query(
         """
-        SELECT a.uid, a.version, a.protocol, a.daddr, d.resource, a.dport, a.block, d.time, d.ttl
+        SELECT a.uid, a.version, a.protocol, a.daddr, d.aname, d.resource, a.dport, a.block, d.time, d.ttl
         FROM access AS a
-        LEFT JOIN dns AS d ON d.qname = a.daddr
+        LEFT JOIN dns AS d ON d.qname = a.daddr AND d.time + d.ttl > :now
         WHERE a.block >= 0
-          AND (d.time IS NULL OR d.time + d.ttl >= :now)
-          AND (:dname IS NULL OR a.daddr = :dname)
         """
     )
-    suspend fun getAccessDns(now: Long, dname: String?): List<AccessDnsRow>
+    suspend fun getAccessDns(now: Long): List<AccessDnsRow>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertForward(entity: ForwardEntity): Long

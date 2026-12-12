@@ -23,7 +23,7 @@ rustup target add aarch64-linux-android
 | Android NDK | 30.0.16248370 | Pinned as `quietguard.ndkVersion` in `gradle.properties`; override with `-Pquietguard.ndkVersion=<version>` |
 | Rust | stable, with Cargo | One rustup target per ABI you build: `aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android` |
 
-Gradle 9.8.1 comes from the wrapper. The web demo needs no Android SDK, NDK or Rust.
+Gradle 9.9.1 comes from the wrapper. The web demo needs no Android SDK, NDK or Rust.
 
 ## Run it
 
@@ -63,7 +63,27 @@ How the layers depend on each other: [ARCHITECTURE.md](ARCHITECTURE.md).
 [CI](../.github/workflows/ci.yml) runs all three checks on pushes and pull requests. Android CI runs the
 shared and app host tests and builds an arm64 debug APK. The [Release](../.github/workflows/release.yml)
 workflow builds the release artifact on `v*` tags.
-Multi-ABI builds, emulator tests and Play packaging are not covered anywhere.
+The VPN job builds separate x86_64 APKs and exercises a real Android 36 tunnel on a disposable emulator.
+CI does not verify a combined multi-ABI build or Play packaging.
+
+## Test VPN enforcement locally
+
+Use a fresh AVD named `QuietGuardCheck`. The test refuses to run on a phone or on an emulator
+where QuietGuard is already installed. It installs the debug and instrumentation APKs, authorizes
+VPN use on that emulator, and removes both APKs at the end.
+
+With the emulator booted, substitute its ABI and serial as needed.
+
+```bash
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -Pquietguard.abis=arm64-v8a
+./scripts/verify-vpn.py emulator-5576
+```
+
+The test APK opens TCP connections to a temporary echo server bound to the host loopback.
+The suite checks the separate UID before activation, after blocking and allowing it, during
+Lockdown, after an explicit exception, and after shutdown. It checks a blocked attempt in
+Room and tests correction of provisional TCP admissions against an isolated in-memory database.
+The Linux CI wrapper `scripts/verify-vpn-emulator.sh` starts a new AVD with KVM acceleration.
 
 ## Store screenshots and icon
 

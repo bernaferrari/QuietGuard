@@ -9,42 +9,18 @@ import com.bernaferrari.quietguard.generated.resources.Res
 import com.bernaferrari.quietguard.generated.resources.action_back
 import com.bernaferrari.quietguard.generated.resources.menu_about
 import com.bernaferrari.quietguard.generated.resources.menu_ok
-import com.bernaferrari.quietguard.generated.resources.setting_access
 import com.bernaferrari.quietguard.generated.resources.setting_auto
 import com.bernaferrari.quietguard.generated.resources.setting_delay
-import com.bernaferrari.quietguard.generated.resources.setting_dns
-import com.bernaferrari.quietguard.generated.resources.setting_dns2
-import com.bernaferrari.quietguard.generated.resources.setting_pcap_file_size
-import com.bernaferrari.quietguard.generated.resources.setting_pcap_record_size
-import com.bernaferrari.quietguard.generated.resources.setting_rcode
-import com.bernaferrari.quietguard.generated.resources.setting_socks5_addr
-import com.bernaferrari.quietguard.generated.resources.setting_socks5_password
-import com.bernaferrari.quietguard.generated.resources.setting_socks5_port
-import com.bernaferrari.quietguard.generated.resources.setting_socks5_username
-import com.bernaferrari.quietguard.generated.resources.setting_stats_frequency
-import com.bernaferrari.quietguard.generated.resources.setting_stats_samples
-import com.bernaferrari.quietguard.generated.resources.setting_ttl
-import com.bernaferrari.quietguard.generated.resources.setting_update_result_available
-import com.bernaferrari.quietguard.generated.resources.setting_validate
-import com.bernaferrari.quietguard.generated.resources.setting_vpn4
-import com.bernaferrari.quietguard.generated.resources.setting_vpn6
 import com.bernaferrari.quietguard.generated.resources.settings_group_mobile
 import com.bernaferrari.quietguard.generated.resources.settings_group_screen
 import com.bernaferrari.quietguard.generated.resources.settings_group_local_network
 import com.bernaferrari.quietguard.generated.resources.settings_group_automation
 import com.bernaferrari.quietguard.generated.resources.settings_group_metered
-import com.bernaferrari.quietguard.generated.resources.settings_group_logging
-import com.bernaferrari.quietguard.generated.resources.settings_group_filtering
-import com.bernaferrari.quietguard.generated.resources.settings_group_protection
-import com.bernaferrari.quietguard.generated.resources.settings_group_statistics
 import com.bernaferrari.quietguard.generated.resources.setting_appearance_auto
 import com.bernaferrari.quietguard.generated.resources.setting_appearance_dark
 import com.bernaferrari.quietguard.generated.resources.setting_appearance_light
 import com.bernaferrari.quietguard.generated.resources.setting_call
 import com.bernaferrari.quietguard.generated.resources.setting_eu_roaming
-import com.bernaferrari.quietguard.generated.resources.setting_filter
-import com.bernaferrari.quietguard.generated.resources.setting_filter_udp
-import com.bernaferrari.quietguard.generated.resources.setting_forwarding
 import com.bernaferrari.quietguard.generated.resources.setting_hosts
 import com.bernaferrari.quietguard.generated.resources.setting_hosts_append
 import com.bernaferrari.quietguard.generated.resources.hosts_import_action
@@ -56,54 +32,25 @@ import com.bernaferrari.quietguard.generated.resources.setting_hosts_download
 import com.bernaferrari.quietguard.generated.resources.setting_hosts_url
 import com.bernaferrari.quietguard.generated.resources.setting_ip6
 import com.bernaferrari.quietguard.generated.resources.setting_lan
-import com.bernaferrari.quietguard.generated.resources.setting_lockdown
-import com.bernaferrari.quietguard.generated.resources.setting_lockdown_other
-import com.bernaferrari.quietguard.generated.resources.setting_lockdown_wifi
-import com.bernaferrari.quietguard.generated.resources.setting_log_app
-import com.bernaferrari.quietguard.generated.resources.setting_log_retention_days
 import com.bernaferrari.quietguard.generated.resources.setting_metered
 import com.bernaferrari.quietguard.generated.resources.setting_metered_2g
 import com.bernaferrari.quietguard.generated.resources.setting_metered_3g
 import com.bernaferrari.quietguard.generated.resources.setting_metered_4g
 import com.bernaferrari.quietguard.generated.resources.setting_national_roaming
-import com.bernaferrari.quietguard.generated.resources.setting_pcap
 import com.bernaferrari.quietguard.generated.resources.setting_screen_on
 import com.bernaferrari.quietguard.generated.resources.setting_screen_other
 import com.bernaferrari.quietguard.generated.resources.setting_screen_wifi
 import com.bernaferrari.quietguard.generated.resources.setting_section_advanced
 import com.bernaferrari.quietguard.generated.resources.setting_section_appearance
 import com.bernaferrari.quietguard.generated.resources.setting_section_background
-import com.bernaferrari.quietguard.generated.resources.setting_section_diagnostics
-import com.bernaferrari.quietguard.generated.resources.setting_section_dns
 import com.bernaferrari.quietguard.generated.resources.setting_section_firewall
 import com.bernaferrari.quietguard.generated.resources.setting_section_hosts
 import com.bernaferrari.quietguard.generated.resources.setting_section_network
-import com.bernaferrari.quietguard.generated.resources.setting_section_proxy
-import com.bernaferrari.quietguard.generated.resources.setting_section_vpn
-import com.bernaferrari.quietguard.generated.resources.setting_show_resolved
-import com.bernaferrari.quietguard.generated.resources.setting_socks5_enabled
-import com.bernaferrari.quietguard.generated.resources.setting_stats
-import com.bernaferrari.quietguard.generated.resources.setting_stats_top
 import com.bernaferrari.quietguard.generated.resources.setting_subnet
-import com.bernaferrari.quietguard.generated.resources.setting_system
 import com.bernaferrari.quietguard.generated.resources.setting_tethering
-import com.bernaferrari.quietguard.generated.resources.setting_track_usage
-import com.bernaferrari.quietguard.generated.resources.setting_update
-import com.bernaferrari.quietguard.generated.resources.setting_update_checking
-import com.bernaferrari.quietguard.generated.resources.setting_update_now
-import com.bernaferrari.quietguard.generated.resources.setting_update_result_available_unknown
-import com.bernaferrari.quietguard.generated.resources.setting_update_result_failed
-import com.bernaferrari.quietguard.generated.resources.setting_update_result_unavailable
-import com.bernaferrari.quietguard.generated.resources.setting_update_result_up_to_date
 import com.bernaferrari.quietguard.generated.resources.setting_use_hosts
 import com.bernaferrari.quietguard.generated.resources.setting_whitelist_roaming
 import com.bernaferrari.quietguard.generated.resources.summary_block_domains
-import com.bernaferrari.quietguard.generated.resources.summary_log_retention_days
-import com.bernaferrari.quietguard.generated.resources.tooltip_filter
-import com.bernaferrari.quietguard.generated.resources.tooltip_lockdown
-import com.bernaferrari.quietguard.generated.resources.tooltip_pcap
-import com.bernaferrari.quietguard.generated.resources.tooltip_rcode
-import com.bernaferrari.quietguard.generated.resources.tooltip_ttl
 import com.bernaferrari.quietguard.generated.resources.ui_settings_title
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -121,7 +68,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -140,14 +86,12 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -161,8 +105,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.core.stringSetPreferencesKey
-import com.bernaferrari.quietguard.platform.NetGuardPlatform
 import com.bernaferrari.quietguard.ui.screens.vm.SettingsViewModel
 import com.bernaferrari.quietguard.ui.SettingsSection
 import org.koin.compose.viewmodel.koinViewModel
@@ -180,7 +122,6 @@ import com.bernaferrari.quietguard.ui.theme.spacing
 import com.bernaferrari.quietguard.ui.theme.themeSwatchOptions
 
 import com.bernaferrari.quietguard.ui.icons.Icon
-import androidx.compose.material3.Icon as Material3Icon
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -201,45 +142,13 @@ fun SettingsScreen(
     fun bool(key: String, default: Boolean) = prefs[booleanPreferencesKey(key)] ?: default
     fun bool(key: BooleanPreference) = bool(key.name, key.default)
     fun str(key: String, default: String) = prefs[stringPreferencesKey(key)] ?: default
-    fun strSet(key: String, default: Set<String>) = prefs[stringSetPreferencesKey(key)] ?: default
-    fun updateFlag(
-        key: String,
-        value: Boolean,
-        reload: Boolean = false,
-        reloadStats: Boolean = false,
-        updateWidgets: (() -> Unit)? = null,
-    ) {
-        viewModel.putBoolean(key, value)
-        if (reload) {
-            NetGuardPlatform.firewall.reload("settings", false)
-        }
-        if (reloadStats) {
-            NetGuardPlatform.firewall.reloadStats("settings")
-        }
-        updateWidgets?.invoke()
-    }
-
     val requestPhonePermission = rememberPhonePermissionRequester { granted ->
         if (granted) {
-            updateFlag("disable_on_call", true, reload = true)
+            viewModel.updateFirewallFlag("disable_on_call", true)
         }
     }
     var hostImportResult by remember { mutableStateOf<Boolean?>(null) }
     val importHostsFile = rememberHostsFileImporter { hostImportResult = it }
-    var updateCheckInProgress by remember { mutableStateOf(false) }
-    var updateCheckStatus by remember { mutableStateOf<String?>(null) }
-    var updateCheckVersion by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(Unit) {
-        val dispose =
-            viewModel.registerUpdateCheck { status, version ->
-                updateCheckInProgress = false
-                updateCheckStatus = status
-                updateCheckVersion = version
-            }
-        onDispose { dispose() }
-    }
-
     val appearanceMode =
         when (str("appearance", "")) {
             "light", "dark", "auto" -> str("appearance", "auto")
@@ -250,16 +159,6 @@ fun SettingsScreen(
                     "auto"
                 }
         }
-
-    fun updateAppearance(mode: String) {
-        viewModel.putString("appearance", mode)
-        when (mode) {
-            "auto" -> viewModel.removeBoolean("dark_theme")
-            "dark" -> viewModel.putBoolean("dark_theme", true)
-            "light" -> viewModel.putBoolean("dark_theme", false)
-        }
-        NetGuardPlatform.widgets.updateAll()
-    }
 
     val screenTitle =
         when (section) {
@@ -326,17 +225,15 @@ fun SettingsScreen(
                     wifiAllowed = !bool(PreferenceKeys.WHITELIST_WIFI),
                     mobileAllowed = !bool(PreferenceKeys.WHITELIST_OTHER),
                     onToggleWifi = {
-                        updateFlag(
+                        viewModel.updateFirewallFlag(
                             PreferenceKeys.WHITELIST_WIFI.name,
                             !bool(PreferenceKeys.WHITELIST_WIFI),
-                            reload = true,
                         )
                     },
                     onToggleMobile = {
-                        updateFlag(
+                        viewModel.updateFirewallFlag(
                             PreferenceKeys.WHITELIST_OTHER.name,
                             !bool(PreferenceKeys.WHITELIST_OTHER),
-                            reload = true,
                         )
                     },
                 )
@@ -382,7 +279,7 @@ fun SettingsScreen(
                                     ToggleButton(
                                         checked = selected,
                                         onCheckedChange = { isChecked ->
-                                            if (isChecked) updateAppearance(mode)
+                                            if (isChecked) viewModel.updateAppearance(mode)
                                         },
                                         shapes = when (index) {
                                             0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
@@ -453,7 +350,6 @@ fun SettingsScreen(
                                         dynamicColor = dynamicSwatchColor,
                                         onClick = {
                                             viewModel.putString("theme", theme)
-                                            NetGuardPlatform.widgets.updateAll()
                                         },
                                     )
                                 }
@@ -474,7 +370,6 @@ fun SettingsScreen(
                                 dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f,
                                 onSelect = {
                                     viewModel.putString("color_style", it.id)
-                                    NetGuardPlatform.widgets.updateAll()
                                 },
                                 modifier = Modifier.fillMaxWidth().padding(spacing.default),
                             )
@@ -492,7 +387,7 @@ fun SettingsScreen(
                             checked = bool("whitelist_roaming", true),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("whitelist_roaming", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("whitelist_roaming", it) }
                     }
                 }
 
@@ -503,16 +398,16 @@ fun SettingsScreen(
                             checked = bool(PreferenceKeys.SCREEN_ON),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag(PreferenceKeys.SCREEN_ON.name, it, reload = true) }
+                        ) { viewModel.updateFirewallFlag(PreferenceKeys.SCREEN_ON.name, it) }
                     }
                     item { first, last ->
                         SettingTogglePairRow(
                             firstTitle = stringResource(Res.string.setting_screen_wifi),
                             firstChecked = bool("screen_wifi", false),
-                            onFirstCheckedChange = { updateFlag("screen_wifi", it, reload = true) },
+                            onFirstCheckedChange = { viewModel.updateFirewallFlag("screen_wifi", it) },
                             secondTitle = stringResource(Res.string.setting_screen_other),
                             secondChecked = bool("screen_other", false),
-                            onSecondCheckedChange = { updateFlag("screen_other", it, reload = true) },
+                            onSecondCheckedChange = { viewModel.updateFirewallFlag("screen_other", it) },
                             isFirst = first,
                             isLast = last,
                         )
@@ -536,7 +431,7 @@ fun SettingsScreen(
                             checked = bool("subnet", false),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("subnet", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("subnet", it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
@@ -544,7 +439,7 @@ fun SettingsScreen(
                             checked = bool("tethering", false),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("tethering", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("tethering", it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
@@ -552,7 +447,7 @@ fun SettingsScreen(
                             checked = bool("lan", false),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("lan", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("lan", it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
@@ -560,7 +455,7 @@ fun SettingsScreen(
                             checked = bool("ip6", true),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("ip6", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("ip6", it) }
                     }
                 }
 
@@ -584,16 +479,16 @@ fun SettingsScreen(
                             checked = bool(PreferenceKeys.USE_METERED),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("use_metered", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag(PreferenceKeys.USE_METERED.name, it) }
                     }
                     item { first, last ->
                         SettingTogglePairRow(
                             firstTitle = stringResource(Res.string.setting_metered_2g),
-                            firstChecked = bool("unmetered_2g", false),
-                            onFirstCheckedChange = { updateFlag("unmetered_2g", it, reload = true) },
+                            firstChecked = bool(PreferenceKeys.UNMETERED_2G),
+                            onFirstCheckedChange = { viewModel.updateFirewallFlag(PreferenceKeys.UNMETERED_2G.name, it) },
                             secondTitle = stringResource(Res.string.setting_metered_3g),
-                            secondChecked = bool("unmetered_3g", false),
-                            onSecondCheckedChange = { updateFlag("unmetered_3g", it, reload = true) },
+                            secondChecked = bool(PreferenceKeys.UNMETERED_3G),
+                            onSecondCheckedChange = { viewModel.updateFirewallFlag(PreferenceKeys.UNMETERED_3G.name, it) },
                             isFirst = first,
                             isLast = last,
                         )
@@ -601,26 +496,26 @@ fun SettingsScreen(
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_metered_4g),
-                            checked = bool("unmetered_4g", false),
+                            checked = bool(PreferenceKeys.UNMETERED_4G),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("unmetered_4g", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag(PreferenceKeys.UNMETERED_4G.name, it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_national_roaming),
-                            checked = bool("national_roaming", false),
+                            checked = bool(PreferenceKeys.NATIONAL_ROAMING),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("national_roaming", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag(PreferenceKeys.NATIONAL_ROAMING.name, it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
                             title = stringResource(Res.string.setting_eu_roaming),
-                            checked = bool("eu_roaming", false),
+                            checked = bool(PreferenceKeys.EU_ROAMING),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("eu_roaming", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag(PreferenceKeys.EU_ROAMING.name, it) }
                     }
                     item { first, last ->
                         SettingToggleRow(
@@ -632,168 +527,15 @@ fun SettingsScreen(
                             if (enabled) {
                                 requestPhonePermission()
                             } else {
-                                updateFlag("disable_on_call", false, reload = true)
+                                viewModel.updateFirewallFlag("disable_on_call", false)
                             }
                         }
                     }
                 }
             }
 
-            // Advanced Section
             if (section == SettingsSection.Advanced) {
-                SettingsGroup(title = stringResource(Res.string.settings_group_logging)) {
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_system),
-                            checked = bool("manage_system", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { enabled ->
-                            viewModel.putBoolean("manage_system", enabled)
-                            viewModel.putBoolean("show_system", enabled)
-                            NetGuardPlatform.firewall.reload("settings", false)
-                        }
-                    }
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_log_app),
-                            checked = bool("log", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { enabled ->
-                            viewModel.putBoolean("log", enabled)
-                            NetGuardPlatform.firewall.reload("settings", false)
-                        }
-                    }
-                    item { first, last ->
-                        SettingTextRowWithTooltip(
-                            title = stringResource(Res.string.setting_log_retention_days),
-                            tooltip = stringResource(Res.string.summary_log_retention_days),
-                            value = str("log_retention_days", "3"),
-                            keyboardType = KeyboardType.Number,
-                            isFirst = first,
-                            isLast = last,
-                        ) { input ->
-                            val numeric = input.filter(Char::isDigit).take(3)
-                            val normalized =
-                                numeric.toIntOrNull()?.coerceIn(0, 365)?.toString() ?: numeric
-                            viewModel.putString("log_retention_days", normalized)
-                        }
-                    }
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_access),
-                            checked = bool("notify_access", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("notify_access", it) }
-                    }
-                }
-
-                SettingsGroup(title = stringResource(Res.string.settings_group_filtering)) {
-                    item { first, last ->
-                        SettingToggleRowWithTooltip(
-                            title = stringResource(Res.string.setting_filter),
-                            tooltip = stringResource(Res.string.tooltip_filter),
-                            checked = bool("filter", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("filter", it, reload = true) }
-                    }
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_filter_udp),
-                            checked = bool(PreferenceKeys.FILTER_UDP),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag(PreferenceKeys.FILTER_UDP.name, it, reload = true) }
-                    }
-                    item { first, last ->
-                        SettingToggleRowWithTooltip(
-                            title = stringResource(Res.string.setting_lockdown),
-                            tooltip = stringResource(Res.string.tooltip_lockdown),
-                            checked = bool("lockdown", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) {
-                            updateFlag(
-                                "lockdown",
-                                it,
-                                reload = true,
-                                updateWidgets = { NetGuardPlatform.widgets.updateLockdown() },
-                            )
-                        }
-                    }
-                    item { first, last ->
-                        SettingTogglePairRow(
-                            firstTitle = stringResource(Res.string.setting_lockdown_wifi),
-                            firstChecked = bool(PreferenceKeys.LOCKDOWN_WIFI),
-                            onFirstCheckedChange = { updateFlag("lockdown_wifi", it, reload = true) },
-                            secondTitle = stringResource(Res.string.setting_lockdown_other),
-                            secondChecked = bool(PreferenceKeys.LOCKDOWN_OTHER),
-                            onSecondCheckedChange = {
-                                updateFlag("lockdown_other", it, reload = true)
-                            },
-                            isFirst = first,
-                            isLast = last,
-                        )
-                    }
-                }
-
-                SettingsGroup(title = stringResource(Res.string.settings_group_protection)) {
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_track_usage),
-                            checked = bool("track_usage", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("track_usage", it, reload = true) }
-                    }
-                }
-
-                SettingsGroup(title = stringResource(Res.string.settings_group_statistics)) {
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_stats),
-                            checked = bool("show_stats", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("show_stats", it, reloadStats = true) }
-                    }
-                    item { first, last ->
-                        SettingToggleRow(
-                            title = stringResource(Res.string.setting_stats_top),
-                            checked = bool("show_top", false),
-                            isFirst = first,
-                            isLast = last,
-                        ) { updateFlag("show_top", it, reloadStats = true) }
-                    }
-                    item { first, last ->
-                        SettingTextRow(
-                            title = stringResource(Res.string.setting_stats_frequency, SettingValuePlaceholder),
-                            value = str("stats_frequency", "1000"),
-                            keyboardType = KeyboardType.Number,
-                            isFirst = first,
-                            isLast = last,
-                            onValueChange = {
-                                viewModel.putString("stats_frequency", it)
-                            },
-                        )
-                    }
-                    item { first, last ->
-                        SettingTextRow(
-                            title = stringResource(
-                                Res.string.setting_stats_samples,
-                                SettingValuePlaceholder,
-                            ),
-                            value = str("stats_samples", PreferenceKeys.STATS_SAMPLES_DEFAULT),
-                            keyboardType = KeyboardType.Number,
-                            isFirst = first,
-                            isLast = last,
-                            onValueChange = { viewModel.putString("stats_samples", it) },
-                        )
-                    }
-                }
+                SettingsAdvancedSection(prefs, viewModel)
             }
 
             // Hosts Section
@@ -805,7 +547,7 @@ fun SettingsScreen(
                             checked = bool("use_hosts", false),
                             isFirst = first,
                             isLast = last,
-                        ) { updateFlag("use_hosts", it, reload = true) }
+                        ) { viewModel.updateFirewallFlag("use_hosts", it) }
                     }
                     item { first, last ->
                         SettingTextRow(
@@ -824,8 +566,8 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
                 ) {
                     FilledTonalButton(
-                        onClick = { NetGuardPlatform.hosts.startHostsDownload() },
-                        enabled = NetGuardPlatform.hosts.hostsDownloadSupported,
+                        onClick = { viewModel.downloadHosts() },
+                        enabled = viewModel.hostsDownloadSupported,
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.weight(1f),
                     ) {
@@ -892,15 +634,6 @@ fun SettingsScreen(
                 bool = ::bool,
                 str = ::str,
                 viewModel = viewModel,
-                updateCheckInProgress = updateCheckInProgress,
-                updateCheckStatus = updateCheckStatus,
-                updateCheckVersion = updateCheckVersion,
-                onCheckForUpdate = {
-                    updateCheckInProgress = true
-                    updateCheckStatus = null
-                    updateCheckVersion = null
-                    NetGuardPlatform.firewall.checkForUpdateNow("settings")
-                },
             )
 
             if (section == SettingsSection.About) {

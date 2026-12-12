@@ -4,11 +4,14 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import android.util.Base64
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.preferences
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
-import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -17,73 +20,68 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Stores the SOCKS5 user/password pair encrypted with a per-install AndroidKeyStore key. */
+/** A single preference snapshot keeps the endpoint and credentials paired during a save. */
+class Socks5Proxy(
+    val address: String,
+    val port: Int,
+    val username: String,
+    val password: String,
+)
+
 object Socks5CredentialStore {
     @Synchronized
-    fun read(context: Context): Pair<String, String> =
-        try {
-            val file = credentialFile(context)
-            if (!file.exists()) {
-                migratePlaintextIfPresent(context, file)
-            }
-            if (!file.exists()) return "" to ""
-
-            val bytes = atomicFile(context).openRead().use { it.readBytes() }
-            require(bytes.size > IV_LENGTH) { "Truncated SOCKS5 credential file" }
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                key(),
-                GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_LENGTH)),
-            )
-            val plain = cipher.doFinal(bytes, IV_LENGTH, bytes.size - IV_LENGTH)
-            decode(plain)
-        } catch (error: GeneralSecurityException) {
-            throw IllegalStateException("SOCKS5 credentials could not be decrypted", error)
-        } catch (error: IllegalArgumentException) {
-            throw IllegalStateException("SOCKS5 credentials could not be decoded", error)
-        }
-
-    @Synchronized
-    fun write(
-        context: Context,
-        username: String,
-        password: String,
-    ) {
-        try {
-            val file = atomicFile(context)
-            if (username.isEmpty() && password.isEmpty()) {
-                file.delete()
-            } else {
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.ENCRYPT_MODE, key())
-                val iv = cipher.iv
-                check(iv.size == IV_LENGTH) { "Unexpected GCM IV length" }
-                val encrypted = cipher.doFinal(encode(username, password))
-                val output = file.startWrite()
-                try {
-                    output.write(iv + encrypted)
-                    file.finishWrite(output)
-                } catch (error: Throwable) {
-                    file.failWrite(output)
-                    throw error
+    fun readConfig(context: Context): Socks5Proxy? {
+        val preferences = context.preferences()
+        val snapshot = preferences.data.value
+        if (snapshot[booleanPreferencesKey(PreferenceKeys.SOCKS5_ENABLED.name)] != true) return null
+        val encrypted = snapshot[stringPreferencesKey(PreferenceKeys.SOCKS5_CREDENTIALS)]
+        val credentials = when {
+            encrypted == "" -> "" to ""
+            encrypted != null -> decrypt(Base64.decode(encrypted, Base64.NO_WRAP))
+            credentialFile(context).exists() ->
+                decrypt(atomicFile(context).openRead().use { it.readBytes() })
+            else -> {
+                val user = snapshot[stringPreferencesKey("socks5_username")].orEmpty()
+                val pass = snapshot[stringPreferencesKey("socks5_password")].orEmpty()
+                if (user.isNotEmpty() || pass.isNotEmpty()) {
+                    preferences.migrateProxyCredentials(encrypt(user, pass))
                 }
+                user to pass
             }
-            val prefs = context.preferences()
-            prefs.removeString("socks5_username")
-            prefs.removeString("socks5_password")
-        } catch (error: GeneralSecurityException) {
-            throw IllegalStateException("SOCKS5 credentials could not be encrypted", error)
         }
+        return Socks5Proxy(
+            address = snapshot[stringPreferencesKey(PreferenceKeys.SOCKS5_ADDRESS)].orEmpty(),
+            port = snapshot[stringPreferencesKey(PreferenceKeys.SOCKS5_PORT)]?.toIntOrNull() ?: 0,
+            username = credentials.first,
+            password = credentials.second,
+        )
     }
 
-    private fun migratePlaintextIfPresent(context: Context, file: File) {
-        val prefs = context.preferences()
-        val username = prefs.getString("socks5_username", "") ?: ""
-        val password = prefs.getString("socks5_password", "") ?: ""
-        if (username.isNotEmpty() || password.isNotEmpty()) {
-            write(context, username, password)
-        }
+    private fun decrypt(bytes: ByteArray): Pair<String, String> {
+        require(bytes.size > IV_LENGTH) { "Truncated SOCKS5 credentials" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            key(),
+            GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_LENGTH)),
+        )
+        return decode(cipher.doFinal(bytes, IV_LENGTH, bytes.size - IV_LENGTH))
+    }
+
+    @Synchronized
+    internal fun encrypt(username: String, password: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        check(cipher.iv.size == IV_LENGTH) { "Unexpected GCM IV length" }
+        return Base64.encodeToString(
+            cipher.iv + cipher.doFinal(encode(username, password)),
+            Base64.NO_WRAP,
+        )
+    }
+
+    @Synchronized
+    internal fun deleteLegacyFile(context: Context) {
+        atomicFile(context).delete()
     }
 
     private fun key(): SecretKey {
@@ -140,11 +138,10 @@ object Socks5CredentialStore {
     private const val TAG_BITS = 128
 }
 
-actual suspend fun writeSocks5Credentials(username: String, password: String) =
+internal actual suspend fun encryptSocks5Credentials(username: String, password: String): String =
+    withContext(Dispatchers.IO) { Socks5CredentialStore.encrypt(username, password) }
+
+internal actual suspend fun removeLegacySocks5Credentials() =
     withContext(Dispatchers.IO) {
-        Socks5CredentialStore.write(
-            org.koin.core.context.GlobalContext.get().get(),
-            username,
-            password,
-        )
+        Socks5CredentialStore.deleteLegacyFile(org.koin.core.context.GlobalContext.get().get())
     }

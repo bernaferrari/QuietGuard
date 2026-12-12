@@ -11,12 +11,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.input.KeyboardType
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.generated.resources.*
 import com.bernaferrari.quietguard.platform.PlatformToast
 import com.bernaferrari.quietguard.ui.SettingsSection
 import com.bernaferrari.quietguard.ui.icons.MaterialSymbols
 import com.bernaferrari.quietguard.ui.screens.vm.SettingsViewModel
 import com.bernaferrari.quietguard.ui.theme.spacing
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
 @Composable
@@ -28,12 +30,20 @@ internal fun SettingsNetworkSection(
     onOpenDns: () -> Unit,
     onOpenForwarding: () -> Unit,
 ) {
+    if (section != SettingsSection.Network) return
     val spacing = MaterialTheme.spacing
     var rcode by remember { mutableStateOf(str("rcode", "3")) }
-    var ttl by remember { mutableStateOf(str("ttl", "259200")) }
-    var socksEnabled by remember { mutableStateOf(bool("socks5_enabled", false)) }
-    var socksAddress by remember { mutableStateOf(str("socks5_addr", "")) }
-    var socksPort by remember { mutableStateOf(str("socks5_port", "0")) }
+    var ttl by remember {
+        mutableStateOf(str(PreferenceKeys.DNS_TTL, PreferenceKeys.DNS_TTL_DEFAULT_SECONDS.toString()))
+    }
+    val storedProxy = bool(PreferenceKeys.SOCKS5_ENABLED.name, PreferenceKeys.SOCKS5_ENABLED.default)
+    val storedAddress = str(PreferenceKeys.SOCKS5_ADDRESS, "")
+    val storedPort = str(PreferenceKeys.SOCKS5_PORT, "0")
+    var socksEnabled by remember(storedProxy) { mutableStateOf(storedProxy) }
+    var socksAddress by remember(storedAddress) { mutableStateOf(storedAddress) }
+    var socksPort by remember(storedPort) { mutableStateOf(storedPort) }
+    val changingProxy = storedAddress.isNotBlank() &&
+        (storedAddress != socksAddress.trim() || storedPort != socksPort.trim())
     var socksUsername by remember { mutableStateOf("") }
     var socksPassword by remember { mutableStateOf("") }
     var removeCredentials by remember { mutableStateOf(false) }
@@ -42,226 +52,229 @@ internal fun SettingsNetworkSection(
     var dns1 by remember { mutableStateOf(str("dns", "")) }
     var dns2 by remember { mutableStateOf(str("dns2", "")) }
     var saving by remember { mutableStateOf(false) }
-    val invalidMessage = stringResource(Res.string.msg_invalid)
+    val saveFailure = stringResource(Res.string.settings_network_save_failed)
 
-    if (section == SettingsSection.Network) {
-        val validationError = networkValidationError(
-            rcode = rcode,
-            ttl = ttl,
-            socksEnabled = socksEnabled,
-            socksAddress = socksAddress,
-            socksPort = socksPort,
-            socksUsername = socksUsername,
-            socksPassword = socksPassword,
-            vpn4 = vpn4,
-            vpn6 = vpn6,
-            dns1 = dns1,
-            dns2 = dns2,
-        )
+    val saved = stringResource(Res.string.settings_network_saved)
 
-        Column(verticalArrangement = Arrangement.spacedBy(spacing.medium)) {
-            SettingsGroup(title = stringResource(Res.string.setting_section_dns)) {
-                item { first, last ->
-                    SettingTextRowWithTooltip(
-                        title = stringResource(Res.string.setting_rcode, SettingValuePlaceholder),
-                        tooltip = stringResource(Res.string.tooltip_rcode),
-                        value = rcode,
-                        keyboardType = KeyboardType.Number,
-                        isFirst = first,
-                        isLast = last,
-                    ) { rcode = it }
-                }
-                item { first, last ->
-                    SettingTextRowWithTooltip(
-                        title = stringResource(Res.string.setting_ttl, SettingValuePlaceholder),
-                        tooltip = stringResource(Res.string.tooltip_ttl),
-                        value = ttl,
-                        keyboardType = KeyboardType.Number,
-                        isFirst = first,
-                        isLast = last,
-                    ) { ttl = it }
-                }
-                item { first, last ->
-                    SettingsDestinationRow(
-                        title = stringResource(Res.string.setting_show_resolved),
-                        subtitle = stringResource(Res.string.ui_dns_hint),
-                        icon = MaterialSymbols.Filled.Dns,
-                        isFirst = first,
-                        isLast = last,
-                        onClick = onOpenDns,
-                    )
-                }
-            }
-        }
+    val validationError = networkValidationError(
+        rcode = rcode,
+        ttl = ttl,
+        socksEnabled = socksEnabled,
+        socksAddress = socksAddress,
+        socksPort = socksPort,
+        socksUsername = socksUsername,
+        socksPassword = socksPassword,
+        vpn4 = vpn4,
+        vpn6 = vpn6,
+        dns1 = dns1,
+        dns2 = dns2,
+    )
 
-        SettingsGroup(title = stringResource(Res.string.setting_section_proxy)) {
+    Column(verticalArrangement = Arrangement.spacedBy(spacing.medium)) {
+        SettingsGroup(title = stringResource(Res.string.setting_section_dns)) {
             item { first, last ->
-                SettingToggleRow(
-                    title = stringResource(Res.string.setting_socks5_enabled),
-                    checked = socksEnabled,
-                    isFirst = first,
-                    isLast = last,
-                ) { socksEnabled = it }
-            }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_socks5_addr, SettingValuePlaceholder),
-                    value = socksAddress,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = { socksAddress = it },
-                )
-            }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_socks5_port, SettingValuePlaceholder),
-                    value = socksPort,
+                SettingTextRowWithTooltip(
+                    title = stringResource(Res.string.setting_rcode, SettingValuePlaceholder),
+                    tooltip = stringResource(Res.string.tooltip_rcode),
+                    value = rcode,
                     keyboardType = KeyboardType.Number,
                     isFirst = first,
                     isLast = last,
-                    onValueChange = { socksPort = it },
-                )
+                ) { rcode = it }
             }
             item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_socks5_username, SettingValuePlaceholder),
-                    value = socksUsername,
+                SettingTextRowWithTooltip(
+                    title = stringResource(Res.string.setting_ttl, SettingValuePlaceholder),
+                    tooltip = stringResource(Res.string.tooltip_ttl),
+                    value = ttl,
+                    keyboardType = KeyboardType.Number,
                     isFirst = first,
                     isLast = last,
-                    onValueChange = {
-                        socksUsername = it
-                        if (it.isNotEmpty()) removeCredentials = false
-                    },
-                )
+                ) { ttl = it }
             }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_socks5_password, SettingValuePlaceholder),
-                    value = socksPassword,
-                    keyboardType = KeyboardType.Password,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = {
-                        socksPassword = it
-                        if (it.isNotEmpty()) removeCredentials = false
-                    },
-                )
-            }
-            item { first, last ->
-                SettingToggleRow(
-                    title = stringResource(Res.string.setting_socks5_remove_auth),
-                    checked = removeCredentials,
-                    isFirst = first,
-                    isLast = last,
-                ) {
-                    removeCredentials = it
-                    if (it) {
-                        socksUsername = ""
-                        socksPassword = ""
-                    }
-                }
-            }
-        }
-
-        SettingsGroup(title = stringResource(Res.string.setting_section_vpn)) {
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_vpn4, SettingValuePlaceholder),
-                    value = vpn4,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = { vpn4 = it },
-                )
-            }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_vpn6, SettingValuePlaceholder),
-                    value = vpn6,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = { vpn6 = it },
-                )
-            }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_dns, SettingValuePlaceholder),
-                    value = dns1,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = { dns1 = it },
-                )
-            }
-            item { first, last ->
-                SettingTextRow(
-                    title = stringResource(Res.string.setting_dns2, SettingValuePlaceholder),
-                    value = dns2,
-                    isFirst = first,
-                    isLast = last,
-                    onValueChange = { dns2 = it },
-                )
-            }
-            item { _, _ ->
-                Column(verticalArrangement = Arrangement.spacedBy(spacing.small)) {
-                    if (validationError != null) {
-                        Text(
-                            text = stringResource(Res.string.msg_invalid),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                    FilledTonalButton(
-                        enabled = validationError == null && !saving,
-                        onClick = {
-                            saving = true
-                            viewModel.saveNetworkConfig(
-                                values = mapOf(
-                                    "rcode" to rcode,
-                                    "ttl" to ttl,
-                                    "socks5_addr" to socksAddress,
-                                    "socks5_port" to socksPort,
-                                    "vpn4" to vpn4,
-                                    "vpn6" to vpn6,
-                                    "dns" to dns1,
-                                    "dns2" to dns2,
-                                ),
-                                socksEnabled = socksEnabled,
-                                replaceCredentials =
-                                    if (!removeCredentials && socksUsername.isNotEmpty() && socksPassword.isNotEmpty()) {
-                                        socksUsername to socksPassword
-                                    } else {
-                                        null
-                                    },
-                                removeCredentials = removeCredentials,
-                                onSuccess = {
-                                    saving = false
-                                    socksPassword = ""
-                                    socksUsername = ""
-                                    removeCredentials = false
-                                },
-                                onError = {
-                                    saving = false
-                                    PlatformToast.show(invalidMessage)
-                                },
-                            )
-                        },
-                    ) {
-                        Text(stringResource(Res.string.menu_save))
-                    }
-                }
-            }
-        }
-
-        SettingsGroup {
             item { first, last ->
                 SettingsDestinationRow(
-                    title = stringResource(Res.string.ui_forwarding_title),
-                    subtitle = stringResource(Res.string.ui_forwarding_hint),
-                    icon = MaterialSymbols.AutoMirrored.Filled.Forward,
+                    title = stringResource(Res.string.setting_show_resolved),
+                    subtitle = stringResource(Res.string.ui_dns_hint),
+                    icon = MaterialSymbols.Filled.Dns,
                     isFirst = first,
                     isLast = last,
-                    onClick = onOpenForwarding,
+                    onClick = onOpenDns,
                 )
             }
+        }
+    }
+
+    SettingsGroup(title = stringResource(Res.string.setting_section_proxy)) {
+        item { first, last ->
+            SettingToggleRow(
+                title = stringResource(Res.string.setting_socks5_enabled),
+                checked = socksEnabled,
+                subtitle = stringResource(Res.string.settings_proxy_behavior),
+                isFirst = first,
+                isLast = last,
+            ) { socksEnabled = it }
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_socks5_addr, SettingValuePlaceholder),
+                value = socksAddress,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { socksAddress = it },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_socks5_port, SettingValuePlaceholder),
+                value = socksPort,
+                keyboardType = KeyboardType.Number,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { socksPort = it },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_socks5_username, SettingValuePlaceholder),
+                value = socksUsername,
+                isFirst = first,
+                isLast = last,
+                onValueChange = {
+                    socksUsername = it
+                    if (it.isNotEmpty()) removeCredentials = false
+                },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_socks5_password, SettingValuePlaceholder),
+                value = socksPassword,
+                keyboardType = KeyboardType.Password,
+                isFirst = first,
+                isLast = last,
+                onValueChange = {
+                    socksPassword = it
+                    if (it.isNotEmpty()) removeCredentials = false
+                },
+            )
+        }
+        item { first, last ->
+            SettingToggleRow(
+                title = stringResource(Res.string.setting_socks5_remove_auth),
+                checked = removeCredentials,
+                subtitle = if (changingProxy) stringResource(Res.string.settings_proxy_changed) else null,
+                isFirst = first,
+                isLast = last,
+            ) {
+                removeCredentials = it
+                if (it) {
+                    socksUsername = ""
+                    socksPassword = ""
+                }
+            }
+        }
+    }
+
+    SettingsGroup(title = stringResource(Res.string.setting_section_vpn)) {
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_vpn4, SettingValuePlaceholder),
+                value = vpn4,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { vpn4 = it },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_vpn6, SettingValuePlaceholder),
+                value = vpn6,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { vpn6 = it },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_dns, SettingValuePlaceholder),
+                value = dns1,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { dns1 = it },
+            )
+        }
+        item { first, last ->
+            SettingTextRow(
+                title = stringResource(Res.string.setting_dns2, SettingValuePlaceholder),
+                value = dns2,
+                isFirst = first,
+                isLast = last,
+                onValueChange = { dns2 = it },
+            )
+        }
+        item { _, _ ->
+            Column(verticalArrangement = Arrangement.spacedBy(spacing.small)) {
+                if (validationError != null) {
+                    Text(
+                        text = stringResource(validationError),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                FilledTonalButton(
+                    enabled = validationError == null && !saving,
+                    onClick = {
+                        saving = true
+                        viewModel.saveNetworkConfig(
+                            values = mapOf(
+                                "rcode" to rcode,
+                                PreferenceKeys.DNS_TTL to ttl,
+                                PreferenceKeys.SOCKS5_ADDRESS to socksAddress,
+                                PreferenceKeys.SOCKS5_PORT to socksPort,
+                                "vpn4" to vpn4,
+                                "vpn6" to vpn6,
+                                "dns" to dns1,
+                                "dns2" to dns2,
+                            ),
+                            socksEnabled = socksEnabled,
+                            replaceCredentials =
+                                if (!removeCredentials && socksUsername.isNotEmpty() && socksPassword.isNotEmpty()) {
+                                    socksUsername to socksPassword
+                                } else {
+                                    null
+                                },
+                            removeCredentials = removeCredentials,
+                            onSuccess = {
+                                saving = false
+                                PlatformToast.show(saved)
+                                socksPassword = ""
+                                socksUsername = ""
+                                removeCredentials = false
+                            },
+                            onError = {
+                                saving = false
+                                PlatformToast.show(saveFailure)
+                            },
+                        )
+                    },
+                ) {
+                    Text(stringResource(Res.string.menu_save))
+                }
+            }
+        }
+    }
+
+    SettingsGroup {
+        item { first, last ->
+            SettingsDestinationRow(
+                title = stringResource(Res.string.ui_forwarding_title),
+                subtitle = stringResource(Res.string.ui_forwarding_hint),
+                icon = MaterialSymbols.AutoMirrored.Filled.Forward,
+                isFirst = first,
+                isLast = last,
+                onClick = onOpenForwarding,
+            )
         }
     }
 }
@@ -278,19 +291,19 @@ private fun networkValidationError(
     vpn6: String,
     dns1: String,
     dns2: String,
-): String? {
-    if ((rcode.toIntOrNull() ?: -1) !in 0..15) return "rcode"
+): StringResource? {
+    if ((rcode.toIntOrNull() ?: -1) !in 0..15) return Res.string.settings_invalid_rcode
     val ttlValue = ttl.toLongOrNull() ?: -1L
-    if (ttlValue < 0 || ttlValue > Int.MAX_VALUE) return "ttl"
-    if (!isUsableUnicast(vpn4, 4) || !isUsableUnicast(vpn6, 6)) return "vpn"
-    if (!isOptionalUsableDns(dns1) || !isOptionalUsableDns(dns2)) return "dns"
+    if (ttlValue < 0 || ttlValue > Int.MAX_VALUE) return Res.string.settings_invalid_ttl
+    if (!isUsableUnicast(vpn4, 4) || !isUsableUnicast(vpn6, 6)) return Res.string.settings_invalid_vpn
+    if (!isOptionalUsableDns(dns1) || !isOptionalUsableDns(dns2)) return Res.string.settings_invalid_dns
     if (socksEnabled) {
-        if (!isValidNumericIp(socksAddress)) return "socks address"
-        if ((socksPort.toIntOrNull() ?: 0) !in 1..65535) return "socks port"
+        if (!isLiteralAddress(socksAddress.trim())) return Res.string.settings_invalid_proxy_address
+        if ((socksPort.toIntOrNull() ?: 0) !in 1..65535) return Res.string.settings_invalid_proxy_port
     }
-    if (socksUsername.isEmpty() != socksPassword.isEmpty()) return "credentials"
+    if (socksUsername.isEmpty() != socksPassword.isEmpty()) return Res.string.settings_invalid_proxy_credentials
     if (socksUsername.encodeToByteArray().size > 255 || socksPassword.encodeToByteArray().size > 255) {
-        return "credentials length"
+        return Res.string.settings_invalid_proxy_credentials
     }
     return null
 }

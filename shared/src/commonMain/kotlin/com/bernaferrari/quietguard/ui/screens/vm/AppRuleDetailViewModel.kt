@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.bernaferrari.quietguard.data.TrafficRepository
 import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.platform.AccessEntry
+import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import com.bernaferrari.quietguard.ui.util.UiAsyncState
 import com.bernaferrari.quietguard.ui.util.asUiAsyncState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,6 +28,7 @@ data class AppAccessHistory(
 class AppRuleDetailViewModel(
     private val trafficRepository: TrafficRepository,
 ) : ViewModel() {
+    val appliedPolicy = ProtectionStateReporter.policy
     private val uidFlow = MutableStateFlow(-1)
 
     val accessState: StateFlow<UiAsyncState<AppAccessHistory>> =

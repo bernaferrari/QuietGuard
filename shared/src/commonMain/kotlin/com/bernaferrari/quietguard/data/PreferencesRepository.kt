@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 class PreferencesRepository(
@@ -37,14 +38,20 @@ class PreferencesRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val initial = readInitialPreferences(dataStore)
-    private val state = MutableStateFlow(initial ?: emptyPreferences())
+    private var committed = initial?.withProxyFiltering() ?: emptyPreferences()
+    private val state = MutableStateFlow(committed)
     private val loadedState = MutableStateFlow(initial != null)
     private val listeners = mutableListOf<(String) -> Unit>()
     private val notifications =
         Channel<Pair<Set<String>, List<(String) -> Unit>>>(Channel.UNLIMITED)
     private val lock = SynchronizedObject()
     private val writes = Channel<Write>(Channel.UNLIMITED)
-    private val pending = mutableListOf<(MutablePreferences) -> Unit>()
+    private val pending = ArrayDeque<Write>()
+    private val saveWarnings = Channel<Unit>(Channel.CONFLATED)
+    private val rollbackEvents = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
 
     private data class Write(
         val mutate: (MutablePreferences) -> Unit,
@@ -62,6 +69,10 @@ class PreferencesRepository(
     val data: StateFlow<Preferences> = state.asStateFlow()
     val isLoaded: StateFlow<Boolean> = loadedState.asStateFlow()
     val changes: SharedFlow<Set<String>> = changeEvents.asSharedFlow()
+
+    /** Failures of fire-and-forget edits. A background failure survives until the UI opens. */
+    val unsavedChanges: Flow<Unit> = saveWarnings.receiveAsFlow()
+    val rollbacks: SharedFlow<Unit> = rollbackEvents.asSharedFlow()
 
     val enabledFlow: Flow<Boolean> = data.map { it[KEY_ENABLED] ?: false }.distinctUntilChanged()
 
@@ -82,26 +93,53 @@ class PreferencesRepository(
             if (initial == null) {
                 val stored = dataStore.data.first()
                 synchronized(lock) {
-                    val merged = stored.toMutablePreferences()
-                    pending.forEach { it(merged) }
-                    pending.clear()
-                    publish(merged.toPreferences())
+                    committed = stored.withProxyFiltering()
+                    publishPending()
                     loadedState.value = true
                 }
             }
-            for ((mutate, completion) in writes) {
-                try {
-                    dataStore.edit { mutate(it) }
-                    completion?.complete(Unit)
+            for (write in writes) {
+                val saved = try {
+                    dataStore.edit { write.mutate(it) }
                 } catch (cancelled: CancellationException) {
-                    completion?.cancel(cancelled)
+                    write.completion?.cancel(cancelled)
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (completion != null) completion.completeExceptionally(failure)
-                    else println("Unable to save QuietGuard preferences: ${failure.message}")
+                    val reverted = synchronized(lock) {
+                        val before = state.value
+                        pending.removeFirst()
+                        publishPending()
+                        changedKeys(before, state.value)
+                    }
+                    if (write.completion != null) {
+                        write.completion.completeExceptionally(failure)
+                    } else {
+                        saveWarnings.trySend(Unit)
+                        // Retrying a failed legacy credential migration during every
+                        // reload would otherwise keep the tunnel in a restart loop.
+                        if (reverted.any { it != PreferenceKeys.ENABLED && !it.startsWith("socks5_") }) {
+                            rollbackEvents.tryEmit(Unit)
+                        }
+                    }
+                    continue
                 }
+                synchronized(lock) {
+                    committed = saved
+                    pending.removeFirst()
+                    // Ordinary changes were already published. Awaited changes become
+                    // visible only once the whole transaction has reached disk.
+                    if (write.completion != null) publishPending()
+                }
+                write.completion?.complete(Unit)
             }
         }
+    }
+
+    /** Reapply later optimistic edits, preserving even newer changes to the same key. */
+    private fun publishPending() {
+        val merged = committed.toMutablePreferences()
+        pending.forEach { if (it.completion == null) it.mutate(merged) }
+        publish(merged.toPreferences())
     }
 
     fun addListener(listener: (String) -> Unit): () -> Unit {
@@ -181,18 +219,49 @@ class PreferencesRepository(
         }
     }
 
+    fun setAppearance(mode: String) = update { preferences ->
+        preferences[stringPreferencesKey(PreferenceKeys.APPEARANCE)] = mode
+        val legacy = booleanPreferencesKey("dark_theme")
+        if (mode == "auto") preferences -= legacy else preferences[legacy] = mode == "dark"
+    }
+
     suspend fun setEnabled(enabled: Boolean) {
         val completion = CompletableDeferred<Unit>()
         update(completion) { it[KEY_ENABLED] = enabled }
         completion.await()
     }
 
-    suspend fun saveNetworkSettings(strings: Map<String, String>, flags: Map<String, Boolean>) {
+    internal fun migrateProxyCredentials(encrypted: String) = update { preferences ->
+        val key = stringPreferencesKey(PreferenceKeys.SOCKS5_CREDENTIALS)
+        if (key !in preferences) preferences[key] = encrypted
+        preferences -= stringPreferencesKey("socks5_username")
+        preferences -= stringPreferencesKey("socks5_password")
+    }
+
+    suspend fun saveNetworkSettings(
+        strings: Map<String, String>,
+        flags: Map<String, Boolean>,
+        encryptedCredentials: String? = null,
+    ) {
         val completion = CompletableDeferred<Unit>()
         update(completion) { preferences ->
+            val oldAddress = preferences[stringPreferencesKey(PreferenceKeys.SOCKS5_ADDRESS)]
+            val oldPort = preferences[stringPreferencesKey(PreferenceKeys.SOCKS5_PORT)]
             strings.forEach { (name, value) ->
                 val key = stringPreferencesKey(name)
                 if (value.isBlank()) preferences -= key else preferences[key] = value.trim()
+            }
+            // Credentials belong to one endpoint. Evaluate this inside the disk transaction
+            // so another save cannot change the address between the check and the write.
+            val endpointChanged =
+                oldAddress != preferences[stringPreferencesKey(PreferenceKeys.SOCKS5_ADDRESS)] ||
+                    oldPort != preferences[stringPreferencesKey(PreferenceKeys.SOCKS5_PORT)]
+            if (encryptedCredentials != null || endpointChanged) {
+                // An explicit empty marker prevents restoring removed legacy credentials.
+                preferences[stringPreferencesKey(PreferenceKeys.SOCKS5_CREDENTIALS)] =
+                    encryptedCredentials.orEmpty()
+                preferences -= stringPreferencesKey("socks5_username")
+                preferences -= stringPreferencesKey("socks5_password")
             }
             flags.forEach { (name, value) ->
                 preferences[booleanPreferencesKey(name)] = value
@@ -205,15 +274,30 @@ class PreferencesRepository(
         completion: CompletableDeferred<Unit>? = null,
         mutator: (MutablePreferences) -> Unit,
     ) {
+        val write = Write(
+            mutate = { preferences ->
+                mutator(preferences)
+                if (preferences[KEY_PROXY] == true) preferences[KEY_FILTER] = true
+            },
+            completion = completion,
+        )
         synchronized(lock) {
-            val updated = state.value.toMutablePreferences()
-            mutator(updated)
-            if (loadedState.value && updated == state.value && completion == null) return
-            publish(updated.toPreferences())
-            if (!loadedState.value) pending.add(mutator)
-            check(writes.trySend(Write(mutator, completion)).isSuccess)
+            if (completion == null) {
+                val updated = state.value.toMutablePreferences()
+                write.mutate(updated)
+                if (loadedState.value && pending.isEmpty() && updated == state.value) return
+                publish(updated.toPreferences())
+            }
+            pending.addLast(write)
+            check(writes.trySend(write).isSuccess)
         }
     }
+
+    // Repair legacy configurations immediately, before the service constructs its first tunnel.
+    private fun Preferences.withProxyFiltering(): Preferences =
+        if (this[KEY_PROXY] == true && this[KEY_FILTER] != true) {
+            toMutablePreferences().apply { this[KEY_FILTER] = true }.toPreferences()
+        } else this
 
     private fun publish(next: Preferences) {
         val keys = changedKeys(state.value, next)
@@ -234,6 +318,8 @@ class PreferencesRepository(
     }
 
     companion object {
+        private val KEY_FILTER = booleanPreferencesKey(PreferenceKeys.FILTER)
+        private val KEY_PROXY = booleanPreferencesKey(PreferenceKeys.SOCKS5_ENABLED.name)
         private val KEY_ENABLED = booleanPreferencesKey(PreferenceKeys.ENABLED)
 
         fun namespaced(prefix: String, key: String): String =

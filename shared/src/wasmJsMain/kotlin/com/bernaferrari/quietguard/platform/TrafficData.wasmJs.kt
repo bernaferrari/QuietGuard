@@ -16,6 +16,13 @@ private suspend fun dao() =
         WasmNetGuardDatabase.ensureDemoDataSeeded()
     }
 
+private fun localMidnight(now: Double): Double = js("new Date(now).setHours(0, 0, 0, 0)")
+
+actual suspend fun countBlockedToday(): Long {
+    val now = currentTimeMillis()
+    return dao().countBlocked(localMidnight(now.toDouble()).toLong(), now)
+}
+
 actual suspend fun loadLogs(
     udp: Boolean,
     tcp: Boolean,

@@ -5,7 +5,6 @@ import android.util.Log
 import com.bernaferrari.quietguard.data.db.LogEntity
 import com.bernaferrari.quietguard.data.db.NetGuardDatabase
 import com.bernaferrari.quietguard.data.db.createNetGuardDatabase
-import com.bernaferrari.quietguard.data.preferences
 import java.text.SimpleDateFormat
 import java.util.Date
 import kotlinx.coroutines.runBlocking
@@ -18,15 +17,6 @@ class AndroidFirewallDatabase private constructor(context: Context) {
     private inline fun <T> dbCall(crossinline block: suspend () -> T): T = runBlocking { block() }
 
     fun insertLog(packet: Packet, dname: String?, connection: Int, interactive: Boolean) {
-        val deleteSynSni =
-            packet.protocol == 6 &&
-                packet.daddr != null &&
-                packet.dport > 0 &&
-                packet.uid > 0 &&
-                packet.data == "sni"
-        if (deleteSynSni) {
-            Log.i(TAG, "Deleting SYN/SNI packet=$packet dname=$dname")
-        }
         dbCall {
             dao.insertLogEntry(
                 entity =
@@ -46,8 +36,7 @@ class AndroidFirewallDatabase private constructor(context: Context) {
                         connection = connection,
                         interactive = if (interactive) 1 else 0,
                     ),
-                deleteSynSni = deleteSynSni,
-                synSniAfterTime = packet.time - SYN_SNI_DELAY,
+                replacesSynAt = packet.replacesSynAt,
             )
         }
     }
@@ -99,11 +88,6 @@ class AndroidFirewallDatabase private constructor(context: Context) {
         val qname = rr.QName ?: return false
         val aname = rr.AName ?: return false
         val resource = rr.Resource ?: return false
-        val min = appContext.preferences().getString("ttl", "259200")?.toIntOrNull() ?: 259200
-        var ttl = rr.TTL
-        if (ttl < min) {
-            ttl = min
-        }
         val changed = dbCall {
             dao.upsertDns(
                 com.bernaferrari.quietguard.data.db.DnsEntity(
@@ -111,7 +95,7 @@ class AndroidFirewallDatabase private constructor(context: Context) {
                     qname = qname,
                     aname = aname,
                     resource = resource,
-                    ttl = ttl * 1000L,
+                    ttl = rr.TTL * 1000L,
                     uid = rr.uid,
                 )
             )
@@ -133,8 +117,8 @@ class AndroidFirewallDatabase private constructor(context: Context) {
     fun getQName(uid: Int, ip: String, at: Long): String? =
         dbCall { dao.getQName(uid, ip, at) }
 
-    fun getAccessDns(dname: String?) = dbCall {
-        dao.getAccessDns(System.currentTimeMillis(), dname)
+    fun getAccessDns() = dbCall {
+        dao.getAccessDns(System.currentTimeMillis())
     }
 
     fun addForward(protocol: Int, dport: Int, raddr: String, rport: Int, ruid: Int) {
@@ -159,7 +143,6 @@ class AndroidFirewallDatabase private constructor(context: Context) {
 
     companion object {
         private const val TAG = "QuietGuard.Database"
-        private const val SYN_SNI_DELAY = 5000L
         private var instance: AndroidFirewallDatabase? = null
 
         @Synchronized

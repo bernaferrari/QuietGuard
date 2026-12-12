@@ -355,6 +355,8 @@ pub(crate) enum TcpState {
 pub(crate) struct TcpSession {
     pub(crate) socket: std::net::TcpStream,
     pub(crate) uid: i32,
+    /// Original Android log timestamp for correlating a late TLS decision with its SYN.
+    pub(crate) admitted_at_millis: i64,
     pub(crate) local_sequence: u32,
     pub(crate) remote_sequence: u32,
     /// Next received sequence number not yet written upstream. During TLS
@@ -409,6 +411,7 @@ impl TcpSession {
         target: SocketAddr,
         protect: impl FnOnce(i32) -> io::Result<()>,
         uid: i32,
+        admitted_at_millis: i64,
         local_sequence: u32,
         remote_sequence: u32,
         mss: u16,
@@ -434,6 +437,7 @@ impl TcpSession {
         let mut session = Self {
             socket: socket.into(),
             uid,
+            admitted_at_millis,
             local_sequence,
             remote_sequence,
             forward_sequence: remote_sequence,
@@ -663,6 +667,7 @@ mod tests {
             target,
             |_| Ok(()),
             17,
+            12345,
             200,
             100,
             1460,

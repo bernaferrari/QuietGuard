@@ -4,7 +4,7 @@
 
 <p align="center"><strong>Decide which apps reach the internet.</strong></p>
 
-<p align="center">A private firewall for Android. No root, no account, nothing leaves your phone.</p>
+<p align="center">A private firewall for Android. No root or account required. Firewall rules run on your phone.</p>
 
 <p align="center">
   <a href="https://play.google.com/store/apps/details?id=com.bernaferrari.quietguard"><img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" height="80" alt="Get it on Google Play"></a>

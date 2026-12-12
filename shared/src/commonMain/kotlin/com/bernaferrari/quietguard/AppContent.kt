@@ -10,6 +10,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import com.bernaferrari.quietguard.data.PreferencesRepository
+import com.bernaferrari.quietguard.generated.resources.Res
+import com.bernaferrari.quietguard.generated.resources.settings_save_failed
 import com.bernaferrari.quietguard.platform.PlatformContext
 import com.bernaferrari.quietguard.platform.PlatformToast
 import com.bernaferrari.quietguard.platform.onDemoFirewallToggled
@@ -17,6 +20,8 @@ import com.bernaferrari.quietguard.ui.AppNavigation
 import com.bernaferrari.quietguard.ui.Home
 import com.bernaferrari.quietguard.ui.main.MainViewModel
 import com.bernaferrari.quietguard.ui.theme.NetGuardAppTheme
+import org.jetbrains.compose.resources.stringResource
+import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
 
 @Composable
@@ -30,6 +35,12 @@ fun AppContent(
     NetGuardAppTheme {
         val snackbarHostState = remember { SnackbarHostState() }
         val toastMessage by PlatformToast.message.collectAsState()
+
+        val preferences = koinInject<PreferencesRepository>()
+        val saveWarning = stringResource(Res.string.settings_save_failed)
+        LaunchedEffect(preferences, saveWarning) {
+            preferences.unsavedChanges.collect { snackbarHostState.showSnackbar(saveWarning) }
+        }
 
         LaunchedEffect(toastMessage) {
             val message = toastMessage ?: return@LaunchedEffect

@@ -2,7 +2,6 @@ package com.bernaferrari.quietguard
 
 import android.annotation.TargetApi
 import android.app.AlarmManager
-import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -11,7 +10,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
-import android.net.InetAddresses
 import android.net.IpPrefix
 import android.net.TrafficStats
 import android.net.VpnService
@@ -24,11 +22,13 @@ import android.os.Process
 import android.os.SystemClock
 import android.telephony.TelephonyManager
 import android.text.TextUtils
-import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.domain.AndroidRulesRepository
+import com.bernaferrari.quietguard.domain.AppDecision
+import com.bernaferrari.quietguard.domain.AppliedPolicy
+import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.domain.RuleSetting
 import com.bernaferrari.quietguard.data.PreferencesRepository
 import com.bernaferrari.quietguard.data.db.ForwardEntity
@@ -38,17 +38,12 @@ import com.bernaferrari.quietguard.platform.ProtectionStateReporter
 import com.bernaferrari.quietguard.platform.Socks5CredentialStore
 import com.bernaferrari.quietguard.netguard.NativePcapConfig
 import com.bernaferrari.quietguard.netguard.NativeSocks5Config
-import com.bernaferrari.quietguard.netguard.capabilities
 import com.bernaferrari.quietguard.service.*
 import com.bernaferrari.quietguard.shared.R
 import java.io.File
 import java.io.IOException
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
-import java.net.UnknownHostException
 import java.util.Date
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -103,7 +98,7 @@ class ServiceSinkhole : VpnService() {
         SinkholeForegroundNotifications(
             context = this,
             prefs = prefs,
-            isLockedDown = { isLockedDown(lastMetered) },
+            isLockedDown = { policyLockdown },
             enforcingNotificationId = NOTIFY_ENFORCING,
         )
     }
@@ -117,8 +112,12 @@ class ServiceSinkhole : VpnService() {
     @Volatile private var temporarilyStopped = false
 
     private val allowedUids = HashSet<Int>()
+    @Volatile private var appliedPolicy = AppliedPolicy(false, emptyMap())
+    private val policyLockdown get() = appliedPolicy.lockdown
+    private lateinit var options: TunnelOptions
+    private var minimumTtl = PreferenceKeys.DNS_TTL_DEFAULT_SECONDS
     private val knownUids = HashSet<Int>()
-    private val mapUidIPFilters = HashMap<IpRuleKey, MutableMap<InetAddress, IpRule>>()
+    private val destinationRules = DestinationRules()
     private val mapForward = HashMap<ForwardKey, ForwardEntity>()
     private val mapNotify = HashMap<Int, Boolean>()
     private val lock = ReentrantReadWriteLock(true)
@@ -239,7 +238,7 @@ class ServiceSinkhole : VpnService() {
                 ifInteractive.addAction(Intent.ACTION_SCREEN_OFF)
                 ifInteractive.addAction(ACTION_SCREEN_OFF_DELAYED)
                 ContextCompat.registerReceiver(
-                    this@ServiceSinkhole,
+                    applicationContext,
                     interactiveStateReceiver,
                     ifInteractive,
                     ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -249,7 +248,7 @@ class ServiceSinkhole : VpnService() {
         } else {
             if (registeredInteractiveState) {
                 Log.i(TAG, "Stopping listening for interactive state changes")
-                unregisterReceiver(interactiveStateReceiver)
+                applicationContext.unregisterReceiver(interactiveStateReceiver)
                 registeredInteractiveState = false
                 lastInteractive = false
             }
@@ -284,12 +283,11 @@ class ServiceSinkhole : VpnService() {
                     statsHandler.restart()
                 }
 
-                else -> Log.e(TAG, "Unknown command=$cmd")
             }
 
             if (cmd == Command.start || cmd == Command.reload) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val filter = prefs.getBoolean("filter", false)
+                    val filter = prefs.getBoolean(PreferenceKeys.FILTER)
                     if (filter && isLockdownEnabled()) {
                         showLockdownNotification()
                     } else {
@@ -342,7 +340,7 @@ class ServiceSinkhole : VpnService() {
     }
 
     private fun publishProtection(state: ProtectionState) {
-        ProtectionStateReporter.publish(protectionOwner, state)
+        ProtectionStateReporter.publish(protectionOwner, state, appliedPolicy)
         Widgets.updateFirewall(this)
     }
 
@@ -396,26 +394,7 @@ class ServiceSinkhole : VpnService() {
 
         enterWaitingState()
 
-        val listRule = Rule.getRules(true, this@ServiceSinkhole)
-        val listAllowed = getAllowedRules(listRule)
-        val builder = getBuilder(listAllowed, listRule)
-        val established =
-            tunnelOwner.replace {
-                startVPN(builder) ?: throw StartFailedException(getString(R.string.msg_start_failed))
-            }
-
-        startNative(established, listAllowed, listRule)
-        lastBuilder = builder
-        startForeground(NOTIFY_ENFORCING, foregroundNotifications.enforcing())
-        state = State.enforcing
-        publishProtection(ProtectionState.Active)
-
-        removeWarningNotifications()
-        foregroundNotifications.updateEnforcing(
-            listAllowed.size,
-            listRule.size,
-            domainLists.blockedCount(),
-        )
+        installTunnel(rulesRepository.loadEnforcementRules(), previousBuilder = null)
     }
 
     private fun reload(interactive: Boolean) {
@@ -423,7 +402,7 @@ class ServiceSinkhole : VpnService() {
             prefs.getBoolean(ActivityMain.VPN_DISCLOSURE_ACCEPTED, false) &&
                 VpnService.prepare(this) == null
         ) { "VPN disclosure or system consent is missing" }
-        val listRule = Rule.getRules(true, this@ServiceSinkhole)
+        val listRule = rulesRepository.loadEnforcementRules()
 
         if (interactive) {
             val screenRulesEnabled = prefs.getBoolean(PreferenceKeys.SCREEN_ON)
@@ -448,14 +427,18 @@ class ServiceSinkhole : VpnService() {
         stopNative()
         val previousBuilder = lastBuilder
         lastBuilder = null
+        installTunnel(listRule, previousBuilder)
+    }
 
+    private fun installTunnel(listRule: List<FirewallRule>, previousBuilder: TrackingVpnBuilder?) {
+        options = TunnelOptions(prefs)
         val listAllowed = getAllowedRules(listRule)
-        val builder = getBuilder(listAllowed, listRule)
-        val reuse = vpn != null && builder == previousBuilder
+        val builder = buildTunnel(listAllowed, listRule, policyLockdown, options)
+        val current = vpn
         val established =
-            if (reuse) {
+            if (current != null && builder == previousBuilder) {
                 Log.i(TAG, "Native restart")
-                vpn!!
+                current
             } else {
                 tunnelOwner.replace {
                     startVPN(builder)
@@ -546,7 +529,7 @@ class ServiceSinkhole : VpnService() {
                 MIN_STATS_SAMPLES,
                 MAX_STATS_SAMPLES,
             )
-        val filter = prefs.getBoolean("filter", false)
+        val filter = prefs.getBoolean(PreferenceKeys.FILTER)
         val showTop = prefs.getBoolean("show_top", false)
 
         val ct = SystemClock.elapsedRealtime()
@@ -682,9 +665,7 @@ class ServiceSinkhole : VpnService() {
 
     private fun startVPN(builder: TrackingVpnBuilder): ParcelFileDescriptor? {
         return try {
-            val pfd = builder.establish()
-
-            pfd
+            builder.establish()
         } catch (ex: SecurityException) {
             throw ex
         } catch (ex: Throwable) {
@@ -693,193 +674,26 @@ class ServiceSinkhole : VpnService() {
         }
     }
 
-    private fun getBuilder(listAllowed: List<Rule>, listRule: List<Rule>): TrackingVpnBuilder {
-        val subnet = prefs.getBoolean("subnet", false)
-        val tethering = prefs.getBoolean("tethering", false)
-        val lan = prefs.getBoolean("lan", false)
-        val ip6 = prefs.getBoolean("ip6", true)
-        val filter = prefs.getBoolean("filter", false)
-        val system = prefs.getBoolean("manage_system", false)
-        val allowedNames = listAllowed.mapNotNull { it.packageName }.toSet()
-        val candidates = BasicModeSelection.blockedCandidates(
-            rules = listRule.map { rule ->
-                BasicModeRule(rule.packageName, rule.pkg, rule.apply, rule.system)
-            },
-            manageSystem = system,
-            allowedPackages = allowedNames,
-        )
-
-        val builder = TrackingVpnBuilder()
-        builder.setSession(getString(R.string.app_name))
-        val routedCandidates = if (filter) {
-            0
-        } else {
-            candidates.count { name ->
-                try {
-                    builder.addAllowedApplication(name)
-                    true
-                } catch (_: PackageManager.NameNotFoundException) {
-                    false
-                }
-            }
-        }
-        val captureTraffic = filter || routedCandidates > 0
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(Util.isMeteredNetwork(this))
-        }
-
-        val vpn4 = prefs.getString("vpn4", "10.1.10.1") ?: "10.1.10.1"
-        Log.i(TAG, "Using VPN4=$vpn4")
-        builder.addAddress(vpn4, 32)
-        if (ip6) {
-            val vpn6 =
-                prefs.getString("vpn6", "fd00:1:fd00:1:fd00:1:fd00:1")
-                    ?: "fd00:1:fd00:1:fd00:1:fd00:1"
-            Log.i(TAG, "Using VPN6=$vpn6")
-            builder.addAddress(vpn6, 128)
-        }
-
-        if (filter && captureTraffic) {
-            for (dns in getDns(this@ServiceSinkhole)) {
-                if (ip6 || dns is Inet4Address) {
-                    Log.i(TAG, "Using DNS=$dns")
-                    builder.addDnsServer(dns)
-                }
-            }
-        }
-
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val active = cm.underlay()
-            val props = if (active == null) null else cm.getLinkProperties(active)
-            val domain = props?.domains
-            if (domain != null) {
-                Log.i(TAG, "Using search domain=$domain")
-                builder.addSearchDomain(domain)
-            }
-        } catch (ex: Throwable) {
-            Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-        }
-
-        if (subnet && captureTraffic) {
-            val exclusions = buildList {
-                add(ipPrefix("127.0.0.0", 8))
-
-                if (tethering && !lan) {
-                    add(ipPrefix("192.168.42.0", 23))
-                    add(ipPrefix("192.168.44.0", 24))
-                    add(ipPrefix("192.168.49.0", 24))
-
-                    try {
-                        val nis = NetworkInterface.getNetworkInterfaces()
-                        if (nis != null) {
-                            while (nis.hasMoreElements()) {
-                                val ni = nis.nextElement()
-                                if (
-                                    ni != null &&
-                                        !ni.isLoopback &&
-                                        ni.isUp &&
-                                        ni.name != null &&
-                                        ni.name.startsWith("ap_br_wlan")
-                                ) {
-                                    for (ia in ni.interfaceAddresses.orEmpty()) {
-                                        val host = (ia.address as? Inet4Address)?.hostAddress
-                                        if (host != null) add(ipPrefix(host, 24))
-                                    }
-                                }
-                            }
-                        }
-                    } catch (ex: Throwable) {
-                        Log.e(TAG, ex.toString())
-                    }
-                }
-
-                if (lan) {
-                    add(ipPrefix("10.0.0.0", 8))
-                    add(ipPrefix("172.16.0.0", 12))
-                    add(ipPrefix("192.168.0.0", 16))
-                }
-
-                addAll(carrierRouteExclusions(resources.configuration))
-                add(ipPrefix("224.0.0.0", 3))
-            }
-
-            builder.addRoute("0.0.0.0", 0)
-            for (prefix in exclusions.distinct()) {
-                try {
-                    builder.excludeRoute(prefix)
-                } catch (ex: Throwable) {
-                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                }
-            }
-        } else if (captureTraffic) {
-            builder.addRoute("0.0.0.0", 0)
-        }
-
-        Log.i(TAG, "IPv6=$ip6 capture=$captureTraffic")
-        if (captureTraffic) {
-            builder.allowFamily(OsConstants.AF_INET)
-            if (ip6) {
-                builder.addRoute("::", 0)
-                builder.allowFamily(OsConstants.AF_INET6)
-            }
-        } else {
-            builder.allowFamily(OsConstants.AF_INET)
-            builder.allowFamily(OsConstants.AF_INET6)
-        }
-
-        val mtu = capabilities().mtu.toInt()
-        Log.i(TAG, "MTU=$mtu")
-        builder.setMtu(mtu)
-
-        if (filter) {
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (ex: PackageManager.NameNotFoundException) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-            }
-            for (rule in listRule) {
-                if (!rule.apply || (!system && rule.system)) {
-                    try {
-                        Log.i(TAG, "Not routing " + rule.packageName)
-                        rule.packageName?.let { builder.addDisallowedApplication(it) }
-                    } catch (ex: PackageManager.NameNotFoundException) {
-                        Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                    }
-                }
-            }
-        }
-
-        val configure = Intent(this, ActivityMain::class.java)
-        val pi =
-            PendingIntentCompat.getActivity(this, 0, configure, PendingIntent.FLAG_UPDATE_CURRENT)
-        builder.setConfigureIntent(pi)
-
-        return builder
-    }
-
     private fun startNative(
         vpn: ParcelFileDescriptor,
-        listAllowed: List<Rule>,
-        listRule: List<Rule>,
+        listAllowed: List<FirewallRule>,
+        listRule: List<FirewallRule>,
     ) {
-        val log = prefs.getBoolean("log", false)
-        val filter = prefs.getBoolean("filter", false)
+        val log = options.logging
+        val filter = options.filter
 
         Log.i(TAG, "Start native log=$log filter=$filter")
 
         if (filter) {
             prepareUidAllowed(listAllowed, listRule)
             prepareHostsBlocked()
-            prepareUidIPFilters(null)
-            prepareForwarding()
+            prepareDestinations()
         } else {
             withPolicyWrite {
                 allowedUids.clear()
                 knownUids.clear()
                 domainLists.clear()
-                mapUidIPFilters.clear()
+                destinationRules.clear()
                 mapForward.clear()
             }
         }
@@ -892,19 +706,10 @@ class ServiceSinkhole : VpnService() {
 
         if (log || filter) {
             val rcode = prefs.getString("rcode", "3")?.toIntOrNull() ?: 3
-            if (prefs.getBoolean("socks5_enabled", false)) {
-                val credentials = Socks5CredentialStore.read(this@ServiceSinkhole)
-                nativeEngine.configureSocks5(
-                    NativeSocks5Config(
-                        prefs.getString("socks5_addr", "") ?: "",
-                        prefs.getString("socks5_port", "0")?.toIntOrNull() ?: 0,
-                        credentials.first,
-                        credentials.second,
-                    )
-                )
-            } else {
-                nativeEngine.configureSocks5(null)
-            }
+            val proxy = Socks5CredentialStore.readConfig(this)
+            nativeEngine.configureSocks5(proxy?.let {
+                NativeSocks5Config(it.address, it.port, it.username, it.password)
+            })
 
             Log.i(TAG, "Starting UniFFI tunnel engine")
             nativeEngine.start(vpn.fd, rcode, nativeCallbacks(++nativeGeneration))
@@ -924,14 +729,14 @@ class ServiceSinkhole : VpnService() {
         withPolicyWrite {
             allowedUids.clear()
             knownUids.clear()
-            mapUidIPFilters.clear()
+            destinationRules.clear()
             mapForward.clear()
             mapNotify.clear()
         }
         domainLists.clear()
     }
 
-    private fun prepareUidAllowed(listAllowed: List<Rule>, listRule: List<Rule>) {
+    private fun prepareUidAllowed(listAllowed: List<FirewallRule>, listRule: List<FirewallRule>) {
         withPolicyWrite {
             allowedUids.clear()
             allowedUids.addAll(listAllowed.mapTo(HashSet()) { it.uid })
@@ -942,98 +747,24 @@ class ServiceSinkhole : VpnService() {
 
     private fun prepareHostsBlocked() = domainLists.refreshHosts()
 
-    private fun prepareUidIPFilters(dname: String?) {
+    private fun prepareDestinations() {
+        val database = AndroidFirewallDatabase.getInstance(this)
+        val destinations = database.getAccessDns()
+        val forwards = database.getForwarding()
+        minimumTtl = prefs.getString(PreferenceKeys.DNS_TTL)?.toIntOrNull()?.coerceAtLeast(0)
+            ?: PreferenceKeys.DNS_TTL_DEFAULT_SECONDS
         withPolicyWrite {
-            if (dname == null) {
-                mapUidIPFilters.clear()
-            }
-
-            val rows = AndroidFirewallDatabase.getInstance(this@ServiceSinkhole).getAccessDns(dname)
-            for (row in rows) {
-                val uid = row.uid
-                val version = row.version
-                val protocol = row.protocol
-                val daddr = row.daddr
-                val dresource = row.resource
-                val dport = row.dport
-                val block = row.block > 0
-                val time = row.time ?: System.currentTimeMillis()
-                val ttl = row.ttl ?: 7 * 24 * 3600 * 1000L
-
-                if (isLockedDown(lastMetered)) {
-                    val pkg = packageManager.getPackagesForUid(uid)
-                    if (pkg != null && pkg.isNotEmpty()) {
-                        if (
-                            !prefs.getBoolean(
-                                PreferencesRepository.namespaced("lockdown", pkg[0]),
-                                false,
-                            )
-                        ) {
-                            continue
-                        }
-                    }
-                }
-
-                val key = IpRuleKey(version, protocol, dport, uid)
-                if (!mapUidIPFilters.containsKey(key)) {
-                    mapUidIPFilters[key] = HashMap()
-                }
-
-                try {
-                    val name = if (dresource == null) daddr else dresource
-                    if (Util.isNumericAddress(name)) {
-                        val iname = InetAddress.getByName(name)
-                        if (version == 4 && iname !is Inet4Address) {
-                            continue
-                        }
-                        if (version == 6 && iname !is Inet6Address) {
-                            continue
-                        }
-
-                        val exists = mapUidIPFilters[key]?.containsKey(iname) == true
-                        val currentRule = mapUidIPFilters[key]?.get(iname)
-                        if (!exists || currentRule?.isBlocked() == false) {
-                            val rule = IpRule(key, "$name/$iname", block, time, ttl)
-                            mapUidIPFilters[key]?.put(iname, rule)
-                            if (exists) {
-                                Log.w(TAG, "Address conflict $key $daddr/$dresource")
-                            }
-                        } else if (exists) {
-                            currentRule?.refresh(time, ttl)
-                            if (dname != null && ttl > 60 * 1000L) {
-                                Log.w(TAG, "Address updated $key $daddr/$dresource")
-                            }
-                        } else {
-                            if (dname != null) {
-                                Log.i(TAG, "Ignored $key $daddr/$dresource=$block")
-                            }
-                        }
-                    } else {
-                        Log.w(TAG, "Address not numeric $name")
-                    }
-                } catch (ex: UnknownHostException) {
-                    Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
-                }
-            }
-        }
-    }
-
-    private fun prepareForwarding() {
-        withPolicyWrite {
+            destinationRules.load(destinations)
             mapForward.clear()
-            if (prefs.getBoolean("filter", false)) {
-                for (forward in
-                    AndroidFirewallDatabase.getInstance(this@ServiceSinkhole).getForwarding()) {
-                    mapForward[ForwardKey(forward.protocol, forward.dport)] = forward
-                    Log.i(TAG, "Forward $forward")
-                }
+            for (forward in forwards) {
+                mapForward[ForwardKey(forward.protocol, forward.dport)] = forward
             }
         }
     }
 
-    private fun prepareNotify(listRule: List<Rule>) {
+    private fun prepareNotify(listRule: List<FirewallRule>) {
         val notify = prefs.getBoolean("notify_access", false)
-        val system = prefs.getBoolean("manage_system", false)
+        val system = prefs.getBoolean(PreferenceKeys.MANAGE_SYSTEM)
 
         withPolicyWrite {
             mapNotify.clear()
@@ -1043,99 +774,25 @@ class ServiceSinkhole : VpnService() {
         }
     }
 
-    private fun isLockedDown(metered: Boolean): Boolean {
-        var lockdown = prefs.getBoolean("lockdown", false)
-        val lockdownWifi = prefs.getBoolean(PreferenceKeys.LOCKDOWN_WIFI)
-        val lockdownOther = prefs.getBoolean(PreferenceKeys.LOCKDOWN_OTHER)
-        if (metered) {
-            if (!lockdownOther) lockdown = false
-        } else {
-            if (!lockdownWifi) lockdown = false
-        }
-        return lockdown
-    }
-
-    private fun getAllowedRules(listRule: List<Rule>): List<Rule> {
-        val listAllowed = ArrayList<Rule>()
-
-        val wifi = Util.isWifiActive(this)
-        var metered = Util.isMeteredNetwork(this)
-        val useMetered = prefs.getBoolean(PreferenceKeys.USE_METERED)
-        val generation = Util.getNetworkGeneration(this)
-        val unmetered2g = prefs.getBoolean("unmetered_2g", false)
-        val unmetered3g = prefs.getBoolean("unmetered_3g", false)
-        val unmetered4g = prefs.getBoolean("unmetered_4g", false)
-        var roaming = Util.isRoaming(this@ServiceSinkhole)
-        val national = prefs.getBoolean("national_roaming", false)
-        val eu = prefs.getBoolean("eu_roaming", false)
-        val tethering = prefs.getBoolean("tethering", false)
-        val filter = prefs.getBoolean("filter", false)
-        val manageSystem = prefs.getBoolean("manage_system", false)
-
-        lastConnected = Util.isConnected(this@ServiceSinkhole)
-
-        val orgMetered = metered
-        val orgRoaming = roaming
-
-        if (!lastConnected) {
-            metered = true
-        }
-        if (wifi && !useMetered) {
-            metered = false
-        }
-        if (unmetered2g && "2G" == generation) metered = false
-        if (unmetered3g && "3G" == generation) metered = false
-        if (unmetered4g && "4G" == generation) metered = false
-        lastMetered = metered
-
-        val lockdown = isLockedDown(lastMetered)
-
-        if (roaming && eu) roaming = !Util.isEU(this)
-        if (roaming && national) roaming = !Util.isNational(this)
-
-        Log.i(
-            TAG,
-            "Get allowed" +
-                " connected=" +
-                lastConnected +
-                " wifi=" +
-                wifi +
-                " metered=" +
-                metered +
-                "/" +
-                orgMetered +
-                " generation=" +
-                generation +
-                " roaming=" +
-                roaming +
-                "/" +
-                orgRoaming +
-                " interactive=" +
-                lastInteractive +
-                " tethering=" +
-                tethering +
-                " filter=" +
-                filter +
-                " lockdown=" +
-                lockdown,
-        )
-
-        val screenRulesEnabled = prefs.getBoolean(PreferenceKeys.SCREEN_ON)
-        for (rule in listRule) {
-            if (!rule.pkg || !rule.apply || (!manageSystem && rule.system)) continue
-            val blocked = if (metered) rule.other_blocked else rule.wifi_blocked
-            val screen = screenRulesEnabled && (if (metered) rule.screen_other else rule.screen_wifi)
-            if (
-                (!blocked || (screen && lastInteractive)) &&
-                    (!metered || !(rule.roaming && roaming)) &&
-                    (!lockdown || rule.lockdown)
-            ) {
-                listAllowed.add(rule)
+    private fun getAllowedRules(rules: List<FirewallRule>): List<FirewallRule> {
+        val network = networkConditions(prefs)
+        lastConnected = network.connected
+        lastMetered = network.metered
+        val policy = network.policy(prefs, lastInteractive)
+        val byUid = mutableMapOf<Int, AppDecision>()
+        val ambiguous = mutableSetOf<Int>()
+        val allowed = rules.filter { rule ->
+            val decision = policy.decision(rule)
+            if (rule.installedPackage) {
+                val previous = byUid.put(rule.uid, decision)
+                if (previous != null && previous != decision) ambiguous.add(rule.uid)
             }
+            decision.admitted
         }
-
-        Log.i(TAG, "Allowed ${listAllowed.size} of ${listRule.size}")
-        return listAllowed
+        // Android shares access across a UID. Omit conflicting per-package explanations.
+        ambiguous.forEach(byUid::remove)
+        appliedPolicy = AppliedPolicy(policy.lockdown, byUid)
+        return allowed
     }
 
     private fun cleanupFailedStart() {
@@ -1183,15 +840,15 @@ class ServiceSinkhole : VpnService() {
     }
 
     private fun logPacket(packet: Packet) {
+        if (!options.logging) return
         val connection = if (lastConnected) if (lastMetered) 2 else 1 else 0
         logHandler.queue(packet, connection, lastInteractive)
     }
 
     private fun dnsResolved(rr: ResourceRecord) {
-        if (AndroidFirewallDatabase.getInstance(this@ServiceSinkhole).insertDns(rr)) {
-            Log.i(TAG, "New IP $rr")
-            prepareUidIPFilters(rr.QName)
-        }
+        rr.TTL = maxOf(rr.TTL, minimumTtl)
+        withPolicyWrite { destinationRules.resolved(rr) }
+        logHandler.queueDns(rr)
     }
 
     private fun isDomainBlocked(name: String): Boolean {
@@ -1218,81 +875,26 @@ class ServiceSinkhole : VpnService() {
         val local = InetSocketAddress(saddr, sport)
         val remote = InetSocketAddress(daddr, dport)
 
-        Log.i(TAG, "Get uid local=$local remote=$remote")
-        val uid = cm.getConnectionOwnerUid(protocol, local, remote)
-        Log.i(TAG, "Get uid=$uid")
-        return uid
-    }
-
-    private fun isSupported(protocol: Int): Boolean {
-        return protocol == 1 || protocol == 58 || protocol == 6 || protocol == 17
+        return cm.getConnectionOwnerUid(protocol, local, remote)
     }
 
     private fun isAddressAllowed(packet: Packet): Allowed? {
-        if (packet.version == 6 && !prefs.getBoolean("ip6", true)) {
+        if (packet.version == 6 && !options.ipv6) {
             packet.allowed = false
-            if (prefs.getBoolean("log", false)) logPacket(packet)
+            logPacket(packet)
             return null
         }
         val allowed = withPolicyRead {
-            packet.allowed = false
-            if (prefs.getBoolean("filter", false)) {
-                if (packet.uid < 0) {
-                    Log.w(TAG, "Blocking unresolved owner $packet")
-                } else if (packet.protocol == 17 && !prefs.getBoolean(PreferenceKeys.FILTER_UDP)) {
-                    packet.allowed = true
-                    Log.i(TAG, "Allowing UDP $packet")
-                } else if (
-                    UnknownUidPolicy.allowsUnknownUid(
-                        uid = packet.uid,
-                        knownUid = packet.uid in knownUids,
-                        playStoreRelease = BuildConfig.PLAY_STORE_RELEASE,
-                        supportedProtocol = isSupported(packet.protocol),
-                    )
-                ) {
-                    packet.allowed = true
-                    Log.w(TAG, "Allowing unknown system $packet")
-                } else if (packet.uid == Process.myUid()) {
-                    packet.allowed = true
-                    Log.w(TAG, "Allowing self $packet")
-                } else {
-                    var filtered = false
-                    val key = IpRuleKey(packet.version, packet.protocol, packet.dport, packet.uid)
-                    if (mapUidIPFilters.containsKey(key)) {
-                        try {
-                            val daddr = packet.daddr
-                            if (daddr == null) {
-                                return@withPolicyRead null
-                            }
-                            val iaddr = InetAddress.getByName(daddr)
-                            val map = mapUidIPFilters[key]
-                            if (map != null && map.containsKey(iaddr)) {
-                                val rule = map[iaddr]
-                                if (rule != null && rule.isExpired()) {
-                                    Log.i(TAG, "DNS expired $packet rule $rule")
-                                } else if (rule != null) {
-                                    filtered = true
-                                    packet.allowed = !rule.isBlocked()
-                                    Log.i(
-                                        TAG,
-                                        "Filtering $packet allowed=${packet.allowed} rule $rule",
-                                    )
-                                }
-                            }
-                        } catch (ex: UnknownHostException) {
-                            Log.w(TAG, "Allowed $ex\n" + Log.getStackTraceString(ex))
-                        }
-                    }
-
-                    if (!filtered) {
-                        if (packet.uid in allowedUids) {
-                            packet.allowed = true
-                        } else {
-                            Log.w(TAG, "No rules for $packet")
-                        }
-                    }
-                }
-            }
+            packet.allowed = options.filter && FirewallPolicy.allows(
+                uid = packet.uid,
+                protocol = packet.protocol,
+                known = packet.uid in knownUids,
+                appAllowed = packet.uid in allowedUids,
+                lockdown = policyLockdown,
+                filterUdp = options.filterUdp,
+                playStoreRelease = BuildConfig.PLAY_STORE_RELEASE,
+                self = packet.uid == Process.myUid(),
+            ) { destinationRules.allows(packet) }
 
             val redirect =
                 if (packet.allowed) {
@@ -1310,12 +912,8 @@ class ServiceSinkhole : VpnService() {
             redirect
         }
 
-        if (prefs.getBoolean("log", false)) {
-            if (packet.protocol != 6 || packet.flags != "") {
-                if (packet.uid != Process.myUid()) {
-                    logPacket(packet)
-                }
-            }
+        if ((packet.protocol != 6 || packet.flags != "") && packet.uid != Process.myUid()) {
+            logPacket(packet)
         }
 
         return allowed
@@ -1538,7 +1136,7 @@ class ServiceSinkhole : VpnService() {
         ifUser.addAction(Intent.ACTION_USER_BACKGROUND)
         ifUser.addAction(Intent.ACTION_USER_FOREGROUND)
         ContextCompat.registerReceiver(
-            this,
+            applicationContext,
             userReceiver,
             ifUser,
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -1548,7 +1146,7 @@ class ServiceSinkhole : VpnService() {
         val ifIdle = IntentFilter()
         ifIdle.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         ContextCompat.registerReceiver(
-            this,
+            applicationContext,
             idleStateReceiver,
             ifIdle,
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -1558,7 +1156,7 @@ class ServiceSinkhole : VpnService() {
         val ifAp = IntentFilter()
         ifAp.addAction("android.net.wifi.WIFI_AP_STATE_CHANGED")
         ContextCompat.registerReceiver(
-            this,
+            applicationContext,
             apStateReceiver,
             ifAp,
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -1570,7 +1168,7 @@ class ServiceSinkhole : VpnService() {
         ifPackage.addAction(Intent.ACTION_PACKAGE_REMOVED)
         ifPackage.addDataScheme("package")
         ContextCompat.registerReceiver(
-            this,
+            applicationContext,
             packageChangedReceiver,
             ifPackage,
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -1731,25 +1329,25 @@ class ServiceSinkhole : VpnService() {
         try {
             try {
                 if (registeredInteractiveState) {
-                    unregisterReceiver(interactiveStateReceiver)
+                    applicationContext.unregisterReceiver(interactiveStateReceiver)
                     registeredInteractiveState = false
                 }
                 val tm = getSystemService(TelephonyManager::class.java)
 
                 if (registeredUser) {
-                    unregisterReceiver(userReceiver)
+                    applicationContext.unregisterReceiver(userReceiver)
                     registeredUser = false
                 }
                 if (registeredIdleState) {
-                    unregisterReceiver(idleStateReceiver)
+                    applicationContext.unregisterReceiver(idleStateReceiver)
                     registeredIdleState = false
                 }
                 if (registeredApState) {
-                    unregisterReceiver(apStateReceiver)
+                    applicationContext.unregisterReceiver(apStateReceiver)
                     registeredApState = false
                 }
                 if (registeredPackageChanged) {
-                    unregisterReceiver(packageChangedReceiver)
+                    applicationContext.unregisterReceiver(packageChangedReceiver)
                     registeredPackageChanged = false
                 }
 
@@ -1776,7 +1374,7 @@ class ServiceSinkhole : VpnService() {
             removePrefsListener?.invoke()
             removePrefsListener = null
         } finally {
-            logLooper.quit()
+            logLooper.quitSafely()
             statsLooper.quit()
             executor.shutdownNow()
             commandLooper.quit()
@@ -1807,7 +1405,7 @@ class ServiceSinkhole : VpnService() {
     }
 
     /** Records the effective VPN configuration so equivalent reloads can reuse the tunnel. */
-    private inner class TrackingVpnBuilder : VpnService.Builder() {
+    internal inner class TrackingVpnBuilder : VpnService.Builder() {
         private val fingerprint =
             VpnConfigurationFingerprint(
                 getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -1981,9 +1579,6 @@ class ServiceSinkhole : VpnService() {
                 wlInstance = null
             }
         }
-
-        @JvmStatic
-        fun getDns(context: Context): List<InetAddress> = SinkholeDnsResolver.resolve(context)
 
         @JvmStatic
         fun run(reason: String, context: Context) = sendCommand(context, Command.run, reason)

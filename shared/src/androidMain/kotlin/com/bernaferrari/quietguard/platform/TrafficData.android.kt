@@ -26,6 +26,15 @@ private fun localTimeFormatter() =
 
 private fun dao() = AndroidFirewallDatabase.getInstance(context()).dao
 
+internal fun startOfLocalDay(now: Long, zone: java.time.ZoneId): Long =
+    java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        .atStartOfDay(zone).toInstant().toEpochMilli()
+
+actual suspend fun countBlockedToday(): Long {
+    val now = currentTimeMillis()
+    return dao().countBlocked(startOfLocalDay(now, java.time.ZoneId.systemDefault()), now)
+}
+
 actual suspend fun loadLogs(
     udp: Boolean,
     tcp: Boolean,

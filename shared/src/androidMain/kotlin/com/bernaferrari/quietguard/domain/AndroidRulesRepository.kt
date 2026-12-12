@@ -23,6 +23,10 @@ class AndroidRulesRepository(
             rules.filter { it.visible }.map { it.toFirewallRule() }
         }
 
+    /** Enforcement needs every UID but no labels, host counts or display sorting. */
+    fun loadEnforcementRules(): List<FirewallRule> =
+        Rule.getRules(all = true, context, forEnforcement = true).map { it.toFirewallRule() }
+
     fun loadAllRules(): List<FirewallRule> =
         Rule.getRules(all = true, context).map { it.toFirewallRule() }
 

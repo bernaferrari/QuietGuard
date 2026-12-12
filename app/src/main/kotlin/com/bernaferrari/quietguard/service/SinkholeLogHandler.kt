@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.Message
 import android.util.Log
 import com.bernaferrari.quietguard.*
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
 
 /** Serializes database-backed packet logging without retaining the service as an implicit owner. */
@@ -19,11 +20,16 @@ internal class SinkholeLogHandler(
     private var queueSize = 0
 
     fun queue(packet: Packet, connection: Int, interactive: Boolean) {
+        if (!prefs.getBoolean(PreferenceKeys.LOG)) return
         enqueue(MSG_PACKET) { msg ->
             msg.obj = packet
             msg.arg1 = connection
             msg.arg2 = if (interactive) 1 else 0
         }
+    }
+
+    fun queueDns(rr: ResourceRecord) {
+        enqueue(MSG_DNS) { msg -> msg.obj = rr }
     }
 
     fun account(usage: Usage) {
@@ -35,6 +41,7 @@ internal class SinkholeLogHandler(
             when (msg.what) {
                 MSG_PACKET -> log(msg.obj as Packet, msg.arg1, msg.arg2 != 0)
                 MSG_USAGE -> usage(msg.obj as Usage)
+                MSG_DNS -> AndroidFirewallDatabase.getInstance(context).insertDns(msg.obj as ResourceRecord)
                 else -> Log.e(TAG, "Unknown log message=${msg.what}")
             }
         } catch (error: Throwable) {
@@ -61,11 +68,10 @@ internal class SinkholeLogHandler(
     }
 
     private fun log(packet: Packet, connection: Int, interactive: Boolean) {
+        if (!prefs.getBoolean(PreferenceKeys.LOG)) return
         val database = AndroidFirewallDatabase.getInstance(context)
         val destination = packet.daddr ?: return
-        val domainName = database.getQName(packet.uid, destination, packet.time)
-
-        if (!prefs.getBoolean("log", false)) return
+        val domainName = packet.observedHostname ?: database.getQName(packet.uid, destination, packet.time)
         database.insertLog(packet, domainName, connection, interactive)
 
         if (
@@ -91,8 +97,8 @@ internal class SinkholeLogHandler(
             return
         }
         if (
-            !prefs.getBoolean("filter", false) ||
-                !prefs.getBoolean("log", false) ||
+            !prefs.getBoolean(PreferenceKeys.FILTER) ||
+                !prefs.getBoolean(PreferenceKeys.LOG) ||
                 !prefs.getBoolean("track_usage", false)
         ) {
             return
@@ -101,7 +107,6 @@ internal class SinkholeLogHandler(
         val destination = usage.DAddr ?: return
         val database = AndroidFirewallDatabase.getInstance(context)
         val domainName = database.getQName(usage.Uid, destination, usage.Time)
-        Log.i(TAG, "Usage account $usage dname=$domainName")
         database.updateUsage(usage, domainName)
     }
 
@@ -109,6 +114,7 @@ internal class SinkholeLogHandler(
         const val TAG = "NetGuard.Log"
         const val MSG_PACKET = 1
         const val MSG_USAGE = 2
+        const val MSG_DNS = 3
         const val MAX_QUEUE_SIZE = 250
         const val TCP = 6
         const val UDP = 17

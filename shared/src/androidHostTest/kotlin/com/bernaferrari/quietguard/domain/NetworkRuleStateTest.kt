@@ -8,12 +8,18 @@ class NetworkRuleStateTest {
     fun pausingAndResumingPreservesBothNetworkChoices() {
         for (wifi in listOf(false, true)) {
             for (mobile in listOf(false, true)) {
-                val rule = FirewallRule(wifi_blocked = wifi, other_blocked = mobile)
-                val configured = if (wifi || mobile) NetworkRuleState.Blocked else NetworkRuleState.Allowed
+                var rule = FirewallRule(wifi_blocked = wifi, other_blocked = mobile)
+                val configured = when {
+                    wifi && mobile -> NetworkRuleState.Blocked
+                    wifi || mobile -> NetworkRuleState.Partial
+                    else -> NetworkRuleState.Allowed
+                }
+                assertEquals(wifi || mobile, rule.isRestricted)
                 assertEquals(configured, rule.networkRuleState)
-                rule.apply = false
+                rule = rule.copy(apply = false)
                 assertEquals(NetworkRuleState.Paused, rule.networkRuleState)
-                rule.apply = true
+                assertEquals(false, rule.isRestricted)
+                rule = rule.copy(apply = true)
                 assertEquals(configured, rule.networkRuleState)
             }
         }

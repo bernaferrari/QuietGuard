@@ -62,3 +62,6 @@
 -dontwarn androidx.window.sidecar.SidecarInterface
 -dontwarn androidx.window.sidecar.SidecarProvider
 -dontwarn androidx.window.sidecar.SidecarWindowLayoutInfo
+
+# Keep app diagnostics, including exceptions with network metadata, out of production Logcat.
+-maximumremovedandroidloglevel 6 class com.bernaferrari.quietguard.** { *; }

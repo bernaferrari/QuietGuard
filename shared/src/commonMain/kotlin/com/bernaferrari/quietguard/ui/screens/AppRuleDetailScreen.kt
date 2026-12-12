@@ -1,12 +1,18 @@
 package com.bernaferrari.quietguard.ui.screens
 
 import com.bernaferrari.quietguard.ui.icons.MaterialSymbols
-
-
-
+import com.bernaferrari.quietguard.domain.AppDecision
 
 import org.jetbrains.compose.resources.stringResource
 import com.bernaferrari.quietguard.generated.resources.Res
+import com.bernaferrari.quietguard.generated.resources.applied_rule_allowed
+import com.bernaferrari.quietguard.generated.resources.applied_rule_screen_on
+import com.bernaferrari.quietguard.generated.resources.applied_rule_unmanaged
+import com.bernaferrari.quietguard.generated.resources.applied_rule_lockdown
+import com.bernaferrari.quietguard.generated.resources.applied_rule_roaming
+import com.bernaferrari.quietguard.generated.resources.applied_rule_screen_off
+import com.bernaferrari.quietguard.generated.resources.applied_rule_wifi
+import com.bernaferrari.quietguard.generated.resources.applied_rule_mobile
 import com.bernaferrari.quietguard.generated.resources.action_back
 import com.bernaferrari.quietguard.generated.resources.action_clear_access_history
 import com.bernaferrari.quietguard.generated.resources.section_access_history
@@ -120,6 +126,7 @@ fun AppRuleDetailScreen(
 ) {
     val detailViewModel: AppRuleDetailViewModel = koinViewModel()
     val haptic = LocalHapticFeedback.current
+    val appliedPolicy by detailViewModel.appliedPolicy.collectAsStateWithLifecycle()
     val accessUi by detailViewModel.accessState.collectAsStateWithLifecycle()
     val accessHistoryBelongsToRule = accessUi.data.uid == rule.uid
     val accessEntries = if (accessHistoryBelongsToRule) accessUi.data.entries else emptyList()
@@ -209,6 +216,23 @@ fun AppRuleDetailScreen(
             DetailSection(
                 title = stringResource(if (rule.apply) Res.string.setting_section_firewall else Res.string.rules_paused),
             ) {
+                appliedPolicy?.decisions?.get(rule.uid)?.let { decision ->
+                    val reason = when (decision) {
+                        AppDecision.Allowed -> Res.string.applied_rule_allowed
+                        AppDecision.ScreenOn -> Res.string.applied_rule_screen_on
+                        AppDecision.Unmanaged -> Res.string.applied_rule_unmanaged
+                        AppDecision.Lockdown -> Res.string.applied_rule_lockdown
+                        AppDecision.Roaming -> Res.string.applied_rule_roaming
+                        AppDecision.ScreenOff -> Res.string.applied_rule_screen_off
+                        AppDecision.WifiBlocked -> Res.string.applied_rule_wifi
+                        AppDecision.MobileBlocked -> Res.string.applied_rule_mobile
+                    }
+                    Text(
+                        text = stringResource(reason),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 // IntrinsicSize.Min keeps both tiles the same height when one label wraps.
                 Row(
                     modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
@@ -368,7 +392,7 @@ fun AppRuleDetailScreen(
                             icon = MaterialSymbols.AutoMirrored.Filled.Launch,
                             label = stringResource(Res.string.menu_launch),
                             isLast = !hasAccessHistory,
-                            onClick = { rule.packageName?.let { launchApp(it) } },
+                            onClick = { launchApp(rule.packageName) },
                         )
                     }
                     if (hasAccessHistory) {

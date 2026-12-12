@@ -1,5 +1,6 @@
 package com.bernaferrari.quietguard.platform
 
+import com.bernaferrari.quietguard.domain.AppliedPolicy
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,16 +25,23 @@ object ProtectionStateReporter {
     private val mutableState = MutableStateFlow(ProtectionState.Off)
     val state: StateFlow<ProtectionState> = mutableState.asStateFlow()
 
+    private val mutablePolicy = MutableStateFlow<AppliedPolicy?>(null)
+    val policy = mutablePolicy.asStateFlow()
+
     fun claimOwner(): Long =
         synchronized(lock) {
             ownerToken += 1
+            mutablePolicy.value = null
             mutableState.value = ProtectionState.Off
             ownerToken
         }
 
-    fun publish(owner: Long, state: ProtectionState) {
+    fun publish(owner: Long, state: ProtectionState, policy: AppliedPolicy? = null) {
         synchronized(lock) {
-            if (owner == ownerToken) mutableState.value = state
+            if (owner == ownerToken) {
+                mutablePolicy.value = if (state == ProtectionState.Active) policy else null
+                mutableState.value = state
+            }
         }
     }
 
@@ -42,6 +50,7 @@ object ProtectionStateReporter {
         synchronized(lock) {
             if (owner == ownerToken) {
                 ownerToken += 1
+                mutablePolicy.value = null
                 mutableState.value = ProtectionState.Off
             }
         }
@@ -51,6 +60,7 @@ object ProtectionStateReporter {
     fun publishSimulated(state: ProtectionState) {
         synchronized(lock) {
             ownerToken += 1
+            mutablePolicy.value = null
             mutableState.value = state
         }
     }

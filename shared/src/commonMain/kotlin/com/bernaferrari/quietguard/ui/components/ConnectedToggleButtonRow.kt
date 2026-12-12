@@ -2,6 +2,8 @@ package com.bernaferrari.quietguard.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
@@ -32,7 +34,7 @@ fun <T> ConnectedToggleButtonRow(
     options: List<T>,
     selected: T,
     onSelect: (T) -> Unit,
-    label: (T) -> String,
+    label: @Composable (T) -> String,
     modifier: Modifier = Modifier,
     icon: ((option: T, checked: Boolean) -> MaterialIcon)? = null,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -46,6 +48,7 @@ fun <T> ConnectedToggleButtonRow(
             ToggleButton(
                 checked = checked,
                 onCheckedChange = { if (it) onSelect(option) },
+                contentPadding = PaddingValues(horizontal = if (options.size > 3) 4.dp else 12.dp),
                 shapes = when (index) {
                     0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
                     options.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()

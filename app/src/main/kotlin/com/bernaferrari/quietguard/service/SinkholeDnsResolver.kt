@@ -1,10 +1,10 @@
 package com.bernaferrari.quietguard.service
 
 import android.content.Context
-import android.text.TextUtils
 import android.util.Log
 import android.util.Pair
 import com.bernaferrari.quietguard.Util
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.preferences
 import java.math.BigInteger
 import java.net.Inet4Address
@@ -20,10 +20,9 @@ internal object SinkholeDnsResolver {
         val sysDns = Util.getDefaultDNS(context)
 
         val ip6 = prefs.getBoolean("ip6", true)
-        val filter = prefs.getBoolean("filter", false)
+        val filter = prefs.getBoolean(PreferenceKeys.FILTER)
         val vpnDns1 = prefs.getString("dns", null)
         val vpnDns2 = prefs.getString("dns2", null)
-        Log.i(TAG, "DNS system=" + TextUtils.join(",", sysDns) + " config=$vpnDns1,$vpnDns2")
 
         if (vpnDns1 != null) {
             try {
@@ -41,8 +40,8 @@ internal object SinkholeDnsResolver {
                 if (!(dns.isLoopbackAddress || dns.isAnyLocalAddress) && (ip6 || dns is Inet4Address)) {
                     listDns.add(dns)
                 }
-            } catch (ex: Throwable) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+            } catch (_: Exception) {
+                Log.w(TAG, "Unable to configure DNS server")
             }
         }
 
@@ -59,8 +58,8 @@ internal object SinkholeDnsResolver {
                 ) {
                     listDns.add(ddns)
                 }
-            } catch (ex: Throwable) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+            } catch (_: Exception) {
+                Log.w(TAG, "Unable to configure DNS server")
             }
         }
 
@@ -88,17 +87,13 @@ internal object SinkholeDnsResolver {
                             val ip = BigInteger(1, dns.address)
 
                             if (host.and(mask) == ip.and(mask)) {
-                                Log.i(
-                                    TAG,
-                                    "Local DNS server host=$hostAddress/$prefix dns=$dns"
-                                )
                                 listDns.remove(dns)
                             }
                         }
                     }
                 }
-            } catch (ex: Throwable) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+            } catch (_: Exception) {
+                Log.w(TAG, "Unable to configure DNS server")
             }
         }
 
@@ -110,12 +105,10 @@ internal object SinkholeDnsResolver {
                     listDns.add(InetAddress.getByName("2001:4860:4860::8888"))
                     listDns.add(InetAddress.getByName("2001:4860:4860::8844"))
                 }
-            } catch (ex: Throwable) {
-                Log.e(TAG, ex.toString() + "\n" + Log.getStackTraceString(ex))
+            } catch (_: Exception) {
+                Log.w(TAG, "Unable to configure DNS server")
             }
         }
-
-        Log.i(TAG, "Get DNS=" + TextUtils.join(",", listDns))
 
         return listDns
     }

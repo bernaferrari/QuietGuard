@@ -1,9 +1,11 @@
 package com.bernaferrari.quietguard.ui.main
 
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
+import com.bernaferrari.quietguard.data.TrafficRepository
 import com.bernaferrari.quietguard.domain.FirewallRule
 import com.bernaferrari.quietguard.domain.RulesRepository
 import com.bernaferrari.quietguard.platform.PlatformContext
@@ -18,6 +20,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -46,9 +52,19 @@ data class FirewallUiState(
 class MainViewModel(
     private val preferencesRepository: PreferencesRepository,
     private val rulesRepository: RulesRepository,
+    trafficRepository: TrafficRepository,
 ) : ViewModel() {
     private var pendingRefreshJob: Job? = null
     private var loadJob: Job? = null
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val blockedToday: StateFlow<Long?> = preferencesRepository.data
+        .map { it[booleanPreferencesKey(PreferenceKeys.LOG)] == true || PlatformContext.isDemoMode() }
+        .distinctUntilChanged()
+        .flatMapLatest { logging ->
+            if (logging) trafficRepository.blockedToday() else flowOf(null)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(0, 0), null)
 
     val firewallState: StateFlow<UiAsyncState<FirewallUiState>> =
         combine(

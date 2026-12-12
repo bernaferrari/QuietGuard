@@ -1,37 +1,82 @@
 package com.bernaferrari.quietguard.ui.screens.vm
 
-import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.bernaferrari.quietguard.data.PreferenceKeys
 import com.bernaferrari.quietguard.data.PreferencesRepository
-import com.bernaferrari.quietguard.platform.registerUpdateCheckListener
 import com.bernaferrari.quietguard.platform.NetGuardPlatform
-import com.bernaferrari.quietguard.platform.writeSocks5Credentials
+import com.bernaferrari.quietguard.platform.encryptSocks5Credentials
+import com.bernaferrari.quietguard.platform.registerUpdateCheckListener
+import com.bernaferrari.quietguard.platform.removeLegacySocks5Credentials
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.withContext
 import org.koin.core.annotation.KoinViewModel
+
+data class UpdateCheckState(
+    val inProgress: Boolean = false,
+    val status: String? = null,
+    val version: String? = null,
+)
 
 @KoinViewModel
 class SettingsViewModel(
     private val preferencesRepository: PreferencesRepository,
 ) : ViewModel() {
-    val preferences: StateFlow<Preferences> =
-        preferencesRepository.data.stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5_000),
-            preferencesRepository.data.value,
-        )
+    val preferences = preferencesRepository.data
+    val hostsDownloadSupported get() = NetGuardPlatform.hosts.hostsDownloadSupported
+    val updateCheckSupported get() = NetGuardPlatform.firewall.updateCheckSupported
+
+    private val update = MutableStateFlow(UpdateCheckState())
+    val updateCheck = update.asStateFlow()
+    private var unregisterUpdateCheck: (() -> Unit)? = null
+
+    fun checkForUpdate() {
+        if (!updateCheckSupported || update.value.inProgress) return
+        if (unregisterUpdateCheck == null) {
+            unregisterUpdateCheck = registerUpdateCheckListener { status, version ->
+                update.value = UpdateCheckState(status = status ?: "failed", version = version)
+            }
+        }
+        update.value = UpdateCheckState(inProgress = true)
+        NetGuardPlatform.firewall.checkForUpdateNow("settings")
+    }
+
+    override fun onCleared() {
+        unregisterUpdateCheck?.invoke()
+    }
+
+    fun downloadHosts() = NetGuardPlatform.hosts.startHostsDownload()
+
+    fun updateFirewallFlag(key: String, value: Boolean) {
+        if (key == PreferenceKeys.MANAGE_SYSTEM.name) {
+            preferencesRepository.putBooleans(mapOf(key to value, "show_system" to value))
+        } else {
+            preferencesRepository.putBoolean(key, value)
+        }
+        NetGuardPlatform.firewall.reload("settings")
+        if (key == PreferenceKeys.LOCKDOWN) NetGuardPlatform.widgets.updateLockdown()
+    }
+
+    fun updateStatsFlag(key: String, value: Boolean) {
+        preferencesRepository.putBoolean(key, value)
+        NetGuardPlatform.firewall.reloadStats("settings")
+    }
+
+    fun updateAppearance(mode: String) {
+        preferencesRepository.setAppearance(mode)
+        NetGuardPlatform.widgets.updateAll()
+    }
 
     fun putBoolean(key: String, value: Boolean) = preferencesRepository.putBoolean(key, value)
 
-    fun putString(key: String, value: String?) = preferencesRepository.putString(key, value)
-
-    fun putStringSet(key: String, value: Set<String>) = preferencesRepository.putStringSet(key, value)
-
-    fun putInt(key: String, value: Int) = preferencesRepository.putInt(key, value)
+    fun putString(key: String, value: String?) {
+        preferencesRepository.putString(key, value)
+        if (key == PreferenceKeys.THEME || key == "color_style") NetGuardPlatform.widgets.updateAll()
+    }
 
     fun saveNetworkConfig(
         values: Map<String, String>,
@@ -43,19 +88,25 @@ class SettingsViewModel(
     ) {
         viewModelScope.launch {
             try {
-                when {
-                    removeCredentials -> writeSocks5Credentials("", "")
+                val encrypted = when {
+                    removeCredentials -> ""
                     replaceCredentials != null ->
-                        writeSocks5Credentials(replaceCredentials.first, replaceCredentials.second)
+                        encryptSocks5Credentials(replaceCredentials.first, replaceCredentials.second)
+                    else -> null
                 }
-                preferencesRepository.saveNetworkSettings(
-                    strings = values,
-                    flags = buildMap {
-                        put("socks5_enabled", socksEnabled)
-                        if (socksEnabled) put("filter", true)
-                    },
-                )
-                NetGuardPlatform.firewall.reload("network settings", false)
+                // Once queued, the write survives navigation. Apply its result to the
+                // service even when the settings screen closes during the disk write.
+                withContext(NonCancellable) {
+                    preferencesRepository.saveNetworkSettings(
+                        strings = values,
+                        flags = mapOf(PreferenceKeys.SOCKS5_ENABLED.name to socksEnabled),
+                        encryptedCredentials = encrypted,
+                    )
+                    NetGuardPlatform.firewall.reload("network settings")
+                    if (preferencesRepository.getString(PreferenceKeys.SOCKS5_CREDENTIALS) != null) {
+                        removeLegacySocks5Credentials()
+                    }
+                }
                 onSuccess()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -64,20 +115,4 @@ class SettingsViewModel(
             }
         }
     }
-
-    fun removeString(key: String) = preferencesRepository.removeString(key)
-
-    fun removeBoolean(key: String) = preferencesRepository.removeBoolean(key)
-
-    fun getBoolean(key: String, default: Boolean = false): Boolean =
-        preferencesRepository.getBoolean(key, default)
-
-    fun getString(key: String, default: String? = null): String? =
-        preferencesRepository.getString(key, default)
-
-    fun getInt(key: String, default: Int = 0): Int =
-        preferencesRepository.getInt(key, default)
-
-    fun registerUpdateCheck(onResult: (String?, String?) -> Unit): () -> Unit =
-        registerUpdateCheckListener(onResult)
 }

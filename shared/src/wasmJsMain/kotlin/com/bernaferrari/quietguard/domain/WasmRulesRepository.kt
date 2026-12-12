@@ -28,7 +28,7 @@ class WasmRulesRepository(
                     system = app.system,
                 )
             }
-        cachedRules = demo.map { applyPrefs(it.copy()) }
+        cachedRules = demo.map(::applyPrefs)
         return cachedRules!!
     }
 
@@ -43,47 +43,18 @@ class WasmRulesRepository(
 
     private fun applyPrefs(rule: FirewallRule): FirewallRule {
         val packageName = rule.packageName ?: return rule
-        rule.wifi_blocked =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("wifi", packageName),
-                rule.wifi_default,
-            )
-        rule.other_blocked =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("other", packageName),
-                rule.other_default,
-            )
-        rule.apply =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("apply", packageName),
-                true,
-            )
-        rule.screen_wifi =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("screen_wifi", packageName),
-                rule.screen_wifi_default,
-            )
-        rule.screen_other =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("screen_other", packageName),
-                rule.screen_other_default,
-            )
-        rule.roaming =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("roaming", packageName),
-                rule.roaming_default,
-            )
-        rule.lockdown =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("lockdown", packageName),
-                false,
-            )
-        rule.notify =
-            preferencesRepository.getBoolean(
-                PreferencesRepository.namespaced("notify", packageName),
-                true,
-            )
-        return rule
+        fun value(setting: RuleSetting, default: Boolean) =
+            preferencesRepository.getBoolean(PreferencesRepository.namespaced(setting.prefix, packageName), default)
+        return rule.copy(
+            wifi_blocked = value(RuleSetting.Wifi, rule.wifi_default),
+            other_blocked = value(RuleSetting.Mobile, rule.other_default),
+            apply = value(RuleSetting.Apply, true),
+            screen_wifi = value(RuleSetting.ScreenWifi, rule.screen_wifi_default),
+            screen_other = value(RuleSetting.ScreenMobile, rule.screen_other_default),
+            roaming = value(RuleSetting.Roaming, rule.roaming_default),
+            lockdown = value(RuleSetting.Lockdown, false),
+            notify = value(RuleSetting.Notify, true),
+        )
     }
 
     private fun demoRule(

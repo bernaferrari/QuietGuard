@@ -83,6 +83,7 @@ internal fun SettingToggleRow(
     title: String,
     checked: Boolean,
     subtitle: String? = null,
+    enabled: Boolean = true,
     isFirst: Boolean = true,
     isLast: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
@@ -107,6 +108,7 @@ internal fun SettingToggleRow(
                 .heightIn(min = 64.dp)
                 .toggleable(
                     value = checked,
+                    enabled = enabled,
                     role = Role.Switch,
                     onValueChange = onToggle,
                 )
@@ -136,6 +138,7 @@ internal fun SettingToggleRow(
             // The row is the toggle and already merges the title, so the Switch stays silent.
             Switch(
                 checked = checked,
+                enabled = enabled,
                 onCheckedChange = null,
             )
         }

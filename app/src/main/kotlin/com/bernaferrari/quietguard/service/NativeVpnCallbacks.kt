@@ -49,19 +49,27 @@ internal class NativeVpnCallbacks(
 
     override fun allow(packet: NativePacket): NativeRedirect? =
         guarded(null) {
-            val allowed = addressAllowed(packet.toPacket()) ?: return@guarded null
+            val admission = packet.toPacket()
+            val allowed = addressAllowed(admission) ?: return@guarded null
             val redirected = allowed.raddr != null && allowed.rport != 0
             NativeRedirect(
                 allowed.raddr ?: packet.flow.destination,
                 if (allowed.rport != 0) allowed.rport else packet.flow.destinationPort,
                 redirected,
+                admission.time,
             )
         }
 
     override fun domainBlocked(name: String): Boolean = guarded(true) { domainBlocked.invoke(name) }
 
-    override fun logDnsBlocked(packet: NativePacket) {
-        guarded(Unit) { packetLogger(packet.toPacket()) }
+    override fun logBlocked(packet: NativePacket, synTimeMillis: Long?, hostname: String?) {
+        guarded(Unit) {
+            packetLogger(packet.toPacket().apply {
+                allowed = false
+                replacesSynAt = synTimeMillis
+                observedHostname = hostname
+            })
+        }
     }
 
     override fun dnsResolved(record: NativeDnsRecord) {

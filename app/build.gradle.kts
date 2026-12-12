@@ -54,14 +54,14 @@ val selectedAndroidAbis: List<String> = run {
     requested
 }
 val rustJniDirectory = layout.buildDirectory.dir("generated/rustJniLibs")
-val buildUniffiLibrary by tasks.registering(Exec::class) {
+val buildUniffiLibrary = tasks.register<Exec>("buildUniffiLibrary") {
     workingDir(rustDirectory)
     inputs.files(rustSources)
     outputs.file(hostRustLibrary)
     environment("CARGO_TARGET_DIR", hostRustTargetDirectory.get().asFile)
     commandLine("cargo", "build", "--release")
 }
-val generateUniffiKotlin by tasks.registering(Exec::class) {
+val generateUniffiKotlin = tasks.register<Exec>("generateUniffiKotlin") {
     dependsOn(buildUniffiLibrary)
     workingDir(rustDirectory)
     inputs.file(hostRustLibrary)
@@ -103,6 +103,7 @@ android {
 
     defaultConfig {
         applicationId = "com.bernaferrari.quietguard"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionName = "1.0.1"
         minSdk = androidClangVersion
         targetSdk = 36
@@ -135,6 +136,9 @@ android {
     }
 
     buildTypes {
+        configureEach {
+            proguardFiles(file("proguard-rules.pro"))
+        }
         getByName("release") {
             isMinifyEnabled = true
             if (hasKeystore) {
@@ -163,8 +167,6 @@ android {
         }
         getByName("debug") {
             isMinifyEnabled = false
-
-            proguardFiles(file("proguard-rules.pro"))
             buildConfigField("boolean", "PLAY_STORE_RELEASE", "false")
             buildConfigField(
                 "String",
@@ -258,7 +260,7 @@ gradle.taskGraph.whenReady {
     }
 }
 
-val packageRustJni by tasks.registering(Sync::class) {
+val packageRustJni = tasks.register<Sync>("packageRustJni") {
     dependsOn(buildRustLibraries)
     into(rustJniDirectory)
     selectedAndroidAbis.forEach { abi ->
@@ -286,4 +288,8 @@ dependencies {
 
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.room.runtime)
+    androidTestImplementation(libs.androidx.sqlite.bundled)
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }

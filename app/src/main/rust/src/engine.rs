@@ -48,6 +48,7 @@ fn socket_datagram_limit(version: packet::Version) -> usize {
 pub(crate) struct Redirect {
     pub(crate) address: IpAddr,
     pub(crate) port: u16,
+    pub(crate) admitted_at_millis: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +70,12 @@ pub(crate) trait Callbacks {
     fn uid_for(&mut self, flow: Flow) -> i32;
     fn allow(&mut self, packet: &PacketInfo) -> Option<Redirect>;
     fn domain_blocked(&mut self, name: &str) -> bool;
-    fn log_dns_blocked(&mut self, packet: &PacketInfo);
+    fn log_blocked(
+        &mut self,
+        packet: &PacketInfo,
+        syn_time_millis: Option<i64>,
+        hostname: Option<&str>,
+    );
     fn dns_resolved(&mut self, record: &dns::ResolvedRecord, uid: i32);
     fn protect_socket(&mut self, fd: RawFd) -> io::Result<()>;
     fn usage(&mut self, flow: Flow, usage: Usage);
@@ -499,6 +505,22 @@ impl Engine {
         } else {
             existing_uid.unwrap_or(-1)
         };
+        if self.socks5.is_some() && flow.protocol != packet::TCP {
+            // Report the terminal decision before allow() can record a provisional success.
+            if new_session {
+                callbacks.log_blocked(
+                    &PacketInfo {
+                        flow,
+                        flags,
+                        data: "SOCKS5 requires TCP".into(),
+                        uid,
+                    },
+                    None,
+                    None,
+                );
+            }
+            return;
+        }
         let target = if new_session {
             let info = PacketInfo {
                 flow,
@@ -534,13 +556,9 @@ impl Engine {
             Redirect {
                 address: flow.destination,
                 port: flow.destination_port,
+                admitted_at_millis: 0,
             }
         };
-        if self.socks5.is_some() && flow.protocol != packet::TCP {
-            // SOCKS5 carries TCP only. Admitting UDP or ICMP directly would
-            // silently bypass the configured proxy.
-            return;
-        }
         match packet.transport {
             Transport::Udp { payload } => {
                 self.handle_udp(flow, target, uid, payload, callbacks);
@@ -709,12 +727,16 @@ impl Engine {
         }
         let reply = dns::blocked_response(response, rcode).ok_or(())?;
         if let Some((name, question_type)) = parsed.question.as_ref() {
-            callbacks.log_dns_blocked(&PacketInfo {
-                flow,
-                flags: String::new(),
-                data: format!("qtype {question_type} qname {name} rcode {rcode}"),
-                uid,
-            });
+            callbacks.log_blocked(
+                &PacketInfo {
+                    flow,
+                    flags: String::new(),
+                    data: format!("qtype {question_type} qname {name} rcode {rcode}"),
+                    uid,
+                },
+                None,
+                Some(name),
+            );
         }
         Ok(Some(reply))
     }
@@ -754,6 +776,7 @@ impl Engine {
                 connect_address,
                 |fd| callbacks.protect_socket(fd),
                 uid,
+                target.admitted_at_millis,
                 local_sequence,
                 header.sequence.wrapping_add(1),
                 mss,
@@ -818,7 +841,7 @@ impl Engine {
         // headers of outstanding downstream packets against the peer window.
         session.unconfirmed = 0;
         session.send_window = u32::from(header.window) << session.send_scale;
-        let mut blocked_sni = None;
+        let mut tls_block = None;
         let mut quarantine_ack = None;
         if !header.payload.is_empty() {
             if session.remote_fin_shutdown {
@@ -872,7 +895,7 @@ impl Engine {
                         // ClientHello size is rejected rather than silently
                         // reclassified as ordinary non-TLS traffic.
                         session.state = TcpState::Closing;
-                        blocked_sni = Some((session.local_sequence, session.remote_sequence));
+                        tls_block = Some(("TLS ClientHello too large", None));
                     }
                     tls::ClientHelloParse::NotClientHello => {
                         // Invalid input is not TLS. Release the first-seen
@@ -893,16 +916,26 @@ impl Engine {
                             );
                             if callbacks.domain_blocked(&sni) {
                                 session.state = TcpState::Closing;
-                                blocked_sni =
-                                    Some((session.local_sequence, session.remote_sequence));
+                                tls_block = Some(("Blocked TLS hostname", Some(sni)));
                             }
                         }
                     }
                 }
             }
         }
-        if let Some((sequence, acknowledgement)) = blocked_sni {
-            let _ = session;
+        if let Some((reason, hostname)) = tls_block {
+            let sequence = session.local_sequence;
+            let acknowledgement = session.remote_sequence;
+            callbacks.log_blocked(
+                &PacketInfo {
+                    flow,
+                    flags: header.flags.display(),
+                    data: reason.into(),
+                    uid: session.uid,
+                },
+                Some(session.admitted_at_millis),
+                hostname.as_deref(),
+            );
             self.write_tcp(
                 tun,
                 flow,
@@ -1612,7 +1645,7 @@ mod tests {
     struct TestCallbacks {
         block_domains: bool,
         deny_all: bool,
-        blocked_dns: Vec<PacketInfo>,
+        blocked: Vec<(PacketInfo, Option<i64>, Option<String>)>,
         allowed_packets: Vec<PacketInfo>,
         resolved_records: Vec<dns::ResolvedRecord>,
         exits: Vec<String>,
@@ -1631,6 +1664,7 @@ mod tests {
             Some(Redirect {
                 address: packet.flow.destination,
                 port: packet.flow.destination_port,
+                admitted_at_millis: 12345,
             })
         }
 
@@ -1638,8 +1672,14 @@ mod tests {
             self.block_domains
         }
 
-        fn log_dns_blocked(&mut self, packet: &PacketInfo) {
-            self.blocked_dns.push(packet.clone());
+        fn log_blocked(
+            &mut self,
+            packet: &PacketInfo,
+            syn_time_millis: Option<i64>,
+            hostname: Option<&str>,
+        ) {
+            self.blocked
+                .push((packet.clone(), syn_time_millis, hostname.map(str::to_owned)));
         }
 
         fn dns_resolved(&mut self, record: &dns::ResolvedRecord, _uid: i32) {
@@ -1893,7 +1933,13 @@ mod tests {
             },
             &mut callbacks,
         );
-        assert_eq!(callbacks.allowed_packets.len(), 1);
+        assert!(callbacks.allowed_packets.is_empty());
+        assert_eq!(callbacks.blocked.len(), 1);
+        let (block, syn_time, hostname) = &callbacks.blocked[0];
+        assert_eq!(block.flow, dns_flow);
+        assert_eq!(block.uid, 42);
+        assert_eq!(block.data, "SOCKS5 requires TCP");
+        assert!(syn_time.is_none() && hostname.is_none());
         assert!(engine.sessions.get_mut(dns_flow).is_none());
     }
 
@@ -1947,7 +1993,7 @@ mod tests {
             .expect("blocked DNS response");
         assert_eq!(replacement.len(), 33);
         assert_eq!(&replacement[6..12], &[0; 6]);
-        assert_eq!(callbacks.blocked_dns.len(), 1);
+        assert_eq!(callbacks.blocked.len(), 1);
         assert!(callbacks.resolved_records.is_empty());
 
         let malformed = &dns[..dns.len() - 1];
@@ -2143,6 +2189,13 @@ mod tests {
             ),
             &mut fixture.callbacks,
         );
+        assert_eq!(fixture.callbacks.blocked.len(), 1);
+        let (block, syn_time, hostname) = &fixture.callbacks.blocked[0];
+        assert_eq!(*syn_time, Some(12345));
+        assert_eq!(hostname.as_deref(), Some("example.com"));
+        assert_eq!(block.flow, fixture.flow);
+        assert_eq!(block.uid, 42);
+        assert_eq!(block.data, "Blocked TLS hostname");
         assert_eq!(fixture.callbacks.resolved_records.len(), 1);
         assert_eq!(
             fixture.callbacks.resolved_records[0].question.as_str(),
@@ -2383,6 +2436,7 @@ mod tests {
             SocketAddr::new(tcp_flow.destination, port),
             |_| Ok(()),
             42,
+            12345,
             200,
             101,
             1460,

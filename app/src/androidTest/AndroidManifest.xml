@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application>
+        <!-- Runs under the test APK's UID, separate from the firewall under instrumentation. -->
+        <receiver
+            android:name="com.bernaferrari.quietguard.ProbeReceiver"
+            android:exported="true"
+            android:permission="com.bernaferrari.quietguard.permission.ADMIN" />
+    </application>
+</manifest>

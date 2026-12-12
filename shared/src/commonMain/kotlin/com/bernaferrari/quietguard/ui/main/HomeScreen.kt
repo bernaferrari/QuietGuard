@@ -54,8 +54,8 @@ import com.bernaferrari.quietguard.ui.util.StatePlaceholder
 import com.bernaferrari.quietguard.generated.resources.Res
 import com.bernaferrari.quietguard.generated.resources.home_status_needs_attention_body
 import com.bernaferrari.quietguard.generated.resources.home_status_off_body
-import com.bernaferrari.quietguard.domain.NetworkRuleState
 import com.bernaferrari.quietguard.generated.resources.home_restricted_count
+import com.bernaferrari.quietguard.generated.resources.home_blocked_today
 import com.bernaferrari.quietguard.generated.resources.home_status_on_body
 import com.bernaferrari.quietguard.generated.resources.home_status_paused_body
 import com.bernaferrari.quietguard.generated.resources.home_status_updating_body
@@ -77,10 +77,11 @@ fun HomeScreen(
     onToggleEnabled: (Boolean) -> Unit,
 ) {
     val firewallState by viewModel.firewallState.collectAsStateWithLifecycle()
+    val blockedToday by viewModel.blockedToday.collectAsStateWithLifecycle()
     val rules by viewModel.rulesUiState.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) { viewModel.ensureRulesLoaded() }
     val restrictedCount = remember(rules.data, rules.hasReceived) {
-        if (rules.hasReceived) rules.data.count { it.networkRuleState == NetworkRuleState.Blocked } else null
+        if (rules.hasReceived) rules.data.count { it.isRestricted } else null
     }
     if (!firewallState.isReady) {
         StatePlaceholder(
@@ -134,6 +135,7 @@ fun HomeScreen(
                     requested = requested,
                     protection = protection,
                     restrictedCount = restrictedCount,
+                    blockedToday = blockedToday,
                     active = active,
                     onToggle = onToggleEnabled,
                     modifier = Modifier.fillMaxWidth(),
@@ -153,6 +155,7 @@ private fun StatusCard(
     requested: Boolean,
     protection: ProtectionState,
     restrictedCount: Int?,
+    blockedToday: Long?,
     active: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -357,6 +360,14 @@ private fun StatusCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+            if (blockedToday != null) {
+                Text(
+                    text = stringResource(Res.string.home_blocked_today, blockedToday.toString()),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.primary,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
 
         Switch(

@@ -14,3 +14,10 @@ plugins {
 tasks.named<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
+
+versionCatalogUpdate {
+    keep {
+        keepUnusedVersions.set(true)
+    }
+    versionSelector(nl.littlerobots.vcu.plugin.resolver.VersionSelectors.STABLE)
+}
